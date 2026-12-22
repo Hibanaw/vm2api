@@ -337,6 +337,7 @@
     "legacy/node/src/lib/db/repos/statistics-repo.mjs",
     "legacy/node/src/lib/db/repos/usage-log-preds.mjs",
     "legacy/node/src/lib/db/repos/usage-logs-view.mjs"
+    ,"legacy/node/src/lib/http/public-status.mjs"
    ],
    "rust_crates": [
     "gateway-store"
