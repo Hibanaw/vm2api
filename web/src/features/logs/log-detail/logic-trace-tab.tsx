@@ -4,14 +4,17 @@ import {
   AlertCircle,
   Check,
   CheckCircle,
+  ChevronDown,
   Clock,
   Copy,
   GitBranch,
   Link2,
   RefreshCw,
   Server,
+  Wrench,
   XCircle,
 } from 'lucide-react'
+import { toast } from 'sonner'
 import { formatDuration } from '@/lib/usage-format'
 import { Badge } from '@/components/ui/badge'
 import {
@@ -20,8 +23,11 @@ import {
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
 import {
+  chainTimings,
   chainItemName,
   chainItemStatus,
+  isCommittedFailure,
+  isStickySelectionReason,
   isSuccessStatus,
   selectionReasonLabel,
   terminalStateLabel,
@@ -45,14 +51,35 @@ function Field({ label, value }: { label: string; value: string | null }) {
   )
 }
 
+function formatErrorDetails(
+  details: ProviderChainItem['errorDetails']
+): string | null {
+  if (!details) return null
+  const entries = Object.entries(details)
+  if (!entries.length) return null
+  return entries
+    .map(
+      ([key, value]) =>
+        `${key}=${typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value)}`
+    )
+    .join(' ')
+}
+
 function AttemptDetails({ item }: { item: ProviderChainItem }) {
+  const timings = chainTimings([item])
+  const detailsText = formatErrorDetails(item.errorDetails)
+  const slotCode = chainItemName(item)
+  const accountLabel = item.vmEmail || item.providerName || null
+  const rawIds = [
+    item.vmId && item.vmId !== slotCode ? `槽位 ID: ${item.vmId}` : null,
+    item.accountId && item.accountId !== accountLabel
+      ? `账号 ID: ${item.accountId}`
+      : null,
+  ].filter((x): x is string => Boolean(x))
   return (
     <div className='space-y-2 text-xs'>
-      <Field label='槽位' value={item.vmName || item.vmId} />
-      {item.vmName && item.vmId ? (
-        <Field label='槽位 ID' value={item.vmId} />
-      ) : null}
-      <Field label='账号' value={item.providerName || item.accountId} />
+      <Field label='槽位' value={slotCode} />
+      <Field label='账号' value={accountLabel} />
       <Field label='模型' value={item.model} />
       <Field
         label='选择方式'
@@ -64,19 +91,37 @@ function AttemptDetails({ item }: { item: ProviderChainItem }) {
       />
       <Field label='终态' value={terminalStateLabel(item.terminalState)} />
       <Field label='错误域' value={item.errorScope} />
+      <Field label='错误码' value={item.errorCode ?? null} />
+      <Field label='上游错误类型' value={item.upstreamType ?? null} />
+      <Field label='错误详情' value={detailsText} />
       <Field label='动作' value={item.action} />
       <Field
         label='已提交下游'
         value={item.downstreamCommitted ? '是' : '否'}
       />
+      <Field label='Hop Request ID' value={item.hopRequestId ?? null} />
+      <Field label='Provider Run ID' value={item.providerRunId ?? null} />
+      <Field label='Provider Turn ID' value={item.providerTurnId ?? null} />
       <Field
-        label='调度总耗时'
-        value={item.waitMs != null ? formatDuration(item.waitMs) : null}
+        label='Provider Attempt ID'
+        value={
+          item.providerAttemptId != null ? String(item.providerAttemptId) : null
+        }
       />
       <Field
-        label='调度处理'
+        label='Provider Request ID'
+        value={item.providerRequestId ?? null}
+      />
+      <Field
+        label='调度总耗时'
+        value={timings.waitMs != null ? formatDuration(timings.waitMs) : null}
+      />
+      <Field
+        label='调度与容量等待'
         value={
-          item.schedulingMs != null ? formatDuration(item.schedulingMs) : null
+          timings.schedulingMs != null
+            ? formatDuration(timings.schedulingMs)
+            : null
         }
       />
       <Field
@@ -95,13 +140,26 @@ function AttemptDetails({ item }: { item: ProviderChainItem }) {
       />
       <Field label='开始' value={item.startedAt} />
       <Field label='结束' value={item.completedAt} />
+      {rawIds.length > 0 ? (
+        <details className='pt-1 text-[11px] text-muted-foreground'>
+          <summary className='cursor-pointer hover:text-foreground'>
+            原始内部 ID
+          </summary>
+          <div className='mt-1 space-y-0.5 font-mono break-all'>
+            {rawIds.map((line) => (
+              <div key={line}>{line}</div>
+            ))}
+          </div>
+        </details>
+      ) : null}
     </div>
   )
 }
 
 function attemptTitle(item: ProviderChainItem, index: number): string {
-  if (index > 0) return `重试 #${item.attemptNumber}`
-  return `尝试: ${chainItemName(item)}`
+  const code = chainItemName(item)
+  if (index > 0) return `重试 #${item.attemptNumber} · ${code}`
+  return `尝试: ${code}`
 }
 
 function attemptSubtitle(item: ProviderChainItem): string | null {
@@ -114,7 +172,7 @@ function attemptSubtitle(item: ProviderChainItem): string | null {
 }
 
 function attemptIcon(item: ProviderChainItem, index: number) {
-  if (index === 0 && item.selectionReason === 'sticky') return Link2
+  if (index === 0 && isStickySelectionReason(item.selectionReason)) return Link2
   if (index > 0) return RefreshCw
   const status = chainItemStatus(item)
   if (status === 'success') return CheckCircle
@@ -139,7 +197,17 @@ function formatTimeline(row: UsageLogRow): string {
         item.upstreamStatus != null ? `status=${item.upstreamStatus}` : '',
         item.terminalState ? `state=${item.terminalState}` : '',
         item.errorScope ? `scope=${item.errorScope}` : '',
+        item.errorCode ? `code=${item.errorCode}` : '',
+        item.upstreamType ? `upstream_type=${item.upstreamType}` : '',
+        formatErrorDetails(item.errorDetails) ?? '',
         item.action ? `action=${item.action}` : '',
+        item.hopRequestId ? `hop=${item.hopRequestId}` : '',
+        item.providerRunId ? `run=${item.providerRunId}` : '',
+        item.providerTurnId ? `turn=${item.providerTurnId}` : '',
+        item.providerAttemptId != null
+          ? `attempt=${item.providerAttemptId}`
+          : '',
+        item.providerRequestId ? `provider_req=${item.providerRequestId}` : '',
         item.waitMs != null ? `wait=${item.waitMs}ms` : '',
         item.ttftMs != null ? `ttft=${item.ttftMs}ms` : '',
         item.latencyMs != null ? `latency=${item.latencyMs}ms` : '',
@@ -153,36 +221,44 @@ function formatTimeline(row: UsageLogRow): string {
 function TechnicalTimeline({ row }: { row: UsageLogRow }) {
   const [copied, setCopied] = useState(false)
   const timeline = formatTimeline(row)
+
+  async function handleCopy() {
+    try {
+      await navigator.clipboard.writeText(timeline)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 2000)
+    } catch {
+      toast.error('复制失败，请检查剪贴板权限')
+    }
+  }
+
   return (
     <div className='mt-6 space-y-2 border-t pt-6'>
-      <h4 className='flex items-center gap-2 text-sm font-semibold'>
-        <Clock className='h-4 w-4 text-slate-600' />
-        技术时间线
-      </h4>
       <Collapsible defaultOpen>
-        <CollapsibleTrigger className='text-xs text-muted-foreground hover:text-foreground'>
-          技术时间线
+        <CollapsibleTrigger className='group flex w-full cursor-pointer items-center gap-2 text-sm font-semibold hover:text-primary'>
+          <Clock className='h-4 w-4 text-slate-600 dark:text-slate-400' />
+          <span>技术时间线</span>
+          <ChevronDown className='ml-auto h-3.5 w-3.5 text-muted-foreground transition-transform duration-200 group-data-[state=open]:rotate-180' />
         </CollapsibleTrigger>
         <CollapsibleContent>
           <div className='group relative mt-2 max-h-[400px] overflow-x-hidden overflow-y-auto rounded-lg border bg-muted/50 p-4'>
             <button
               type='button'
               title='复制时间线'
-              className={`absolute top-2 right-2 rounded-md border bg-background/80 p-1.5 transition-opacity hover:bg-muted ${copied ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}`}
-              onClick={() => {
-                void navigator.clipboard.writeText(timeline).then(() => {
-                  setCopied(true)
-                  setTimeout(() => setCopied(false), 2000)
-                })
-              }}
+              aria-label={copied ? '已复制时间线' : '复制时间线'}
+              className={`absolute top-2 right-2 inline-flex size-7 cursor-pointer items-center justify-center rounded-md border bg-background/90 transition-opacity group-focus-within:opacity-100 hover:bg-muted focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:opacity-100 pointer-coarse:after:absolute pointer-coarse:after:-inset-2 [@media(hover:none)]:opacity-100 ${copied ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}`}
+              onClick={() => void handleCopy()}
             >
               {copied ? (
-                <Check className='h-3.5 w-3.5 text-emerald-600' />
+                <Check
+                  className='h-3.5 w-3.5 text-emerald-600'
+                  aria-hidden='true'
+                />
               ) : (
-                <Copy className='h-3.5 w-3.5' />
+                <Copy className='h-3.5 w-3.5' aria-hidden='true' />
               )}
             </button>
-            <pre className='font-mono text-xs leading-relaxed break-words whitespace-pre-wrap'>
+            <pre className='pr-10 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap'>
               {timeline}
             </pre>
           </div>
@@ -197,6 +273,85 @@ function TechnicalTimeline({ row }: { row: UsageLogRow }) {
   )
 }
 
+function ToolContinuationsSection({ row }: { row: UsageLogRow }) {
+  const list = row.toolContinuations ?? []
+  if (!list.length) return null
+  const totalDurationMs = list.reduce(
+    (sum, item) =>
+      sum +
+      (item.durationMs != null && item.durationMs > 0 ? item.durationMs : 0),
+    0
+  )
+  return (
+    <div
+      className='space-y-3 rounded-lg border border-cyan-200/80 bg-cyan-50/40 p-4 dark:border-cyan-900/60 dark:bg-cyan-950/15'
+      data-slot='tool-continuations-section'
+    >
+      <div className='flex flex-wrap items-center justify-between gap-2'>
+        <h4 className='flex items-center gap-2 text-sm font-semibold'>
+          <Wrench className='h-4 w-4 text-cyan-700 dark:text-cyan-400' />
+          <span>已合并工具续接</span>
+          <Badge
+            variant='outline'
+            className='border-cyan-300 bg-cyan-50 px-1.5 py-0 text-[10px] text-cyan-800 dark:border-cyan-800 dark:bg-cyan-950/40 dark:text-cyan-300'
+          >
+            ×{list.length}
+          </Badge>
+        </h4>
+        {totalDurationMs > 0 ? (
+          <span className='font-mono text-xs text-muted-foreground'>
+            累计续接耗时 {formatDuration(totalDurationMs)}
+          </span>
+        ) : null}
+      </div>
+      <p className='text-xs text-muted-foreground'>
+        同一模型响应派发的零 Token
+        工具调用已自动归并到本次会话请求中，避免列表产生 0 Token 噪点。
+      </p>
+      <div className='space-y-2'>
+        {list.map((item, idx) => (
+          <div
+            key={`${item.requestId ?? idx}-${idx}`}
+            className='flex flex-wrap items-center justify-between gap-2 rounded-md border bg-background/80 px-3 py-2 text-xs'
+          >
+            <div className='flex min-w-0 flex-wrap items-center gap-1.5'>
+              <span className='font-mono text-muted-foreground'>
+                #{idx + 1}
+              </span>
+              {item.tools.length > 0 ? (
+                item.tools.map((name, tIdx) => (
+                  <Badge
+                    key={`${name}-${tIdx}`}
+                    variant='secondary'
+                    className='font-mono text-[11px]'
+                  >
+                    {name}
+                  </Badge>
+                ))
+              ) : (
+                <Badge variant='secondary' className='font-mono text-[11px]'>
+                  tool_use
+                </Badge>
+              )}
+              {item.requestId ? (
+                <span className='truncate font-mono text-[11px] text-muted-foreground'>
+                  {item.requestId}
+                </span>
+              ) : null}
+            </div>
+            <div className='flex shrink-0 items-center gap-2 font-mono text-[11px] text-muted-foreground'>
+              {item.durationMs != null ? (
+                <span>{formatDuration(item.durationMs)}</span>
+              ) : null}
+              {item.ts ? <span>{item.ts}</span> : null}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 /** 「决策链」：每次上游尝试一张 StepCard（hub LogicTraceTab 的串行分支）。 */
 export function LogicTraceTab({
   row,
@@ -207,7 +362,7 @@ export function LogicTraceTab({
 }) {
   const chain = row.providerChain
   const base = Date.parse(chain[0]?.startedAt ?? '')
-  const sticky = chain[0]?.selectionReason === 'sticky'
+  const sticky = isStickySelectionReason(chain[0]?.selectionReason)
   const vmCount = new Set(chain.map((item) => item.vmId).filter(Boolean)).size
 
   return (
@@ -279,19 +434,24 @@ export function LogicTraceTab({
               )
             })}
           </div>
-          {row.errorMessage && !isSuccessStatus(row.statusCode) ? (
+          {row.errorMessage &&
+          (!isSuccessStatus(row.statusCode) ||
+            isCommittedFailure(row.statusCode, row.finalState)) ? (
             <div className='space-y-1'>
               <div className='flex items-center gap-2 text-xs font-medium'>
                 <AlertCircle className='h-4 w-4 text-rose-600' />
                 错误
               </div>
-              <pre className='rounded bg-rose-50 p-2 text-[10px] break-words whitespace-pre-wrap dark:bg-rose-950/20'>
+              <pre className='rounded bg-rose-50 p-2.5 text-xs leading-relaxed break-words whitespace-pre-wrap dark:bg-rose-950/20'>
                 {row.errorMessage}
               </pre>
             </div>
           ) : null}
+          <ToolContinuationsSection row={row} />
           <TechnicalTimeline row={row} />
         </>
+      ) : (row.toolContinuations?.length ?? 0) > 0 ? (
+        <ToolContinuationsSection row={row} />
       ) : row.blockedBy ? null : (
         <div className='py-8 text-center text-muted-foreground'>
           <GitBranch className='mx-auto mb-2 h-8 w-8 opacity-50' />

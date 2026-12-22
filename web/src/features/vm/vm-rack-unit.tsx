@@ -5,23 +5,31 @@ import { resetCountdown } from '@/lib/fable-status'
 import { fmtNum, fmtUsd } from '@/lib/format'
 import { geminiAccountStatus } from '@/lib/gemini-account-status'
 import { cn } from '@/lib/utils'
+import {
+  isRestrictedSchedule,
+  restrictionBadgeText,
+  vmManuallyOff,
+} from '@/lib/vm-status'
 import { vmCostLedger } from '@/lib/vm-usage'
+import { Checkbox } from '@/components/ui/checkbox'
+import { GeminiFamilyMiniStrip } from '@/features/vm/gemini-account-quota-lazy'
 import { RISK_SOLID, riskFg, riskLevel } from '@/features/vm/usage-meter'
 import { VmAccountIdentity } from '@/features/vm/vm-account-identity'
+import { useVmActions } from '@/features/vm/vm-actions-context'
+import type { VmPageTheme } from '@/features/vm/vm-page-theme'
 import {
   BLADE_STATE_CLASS,
   BladeControls,
+  CardOverlayTrigger,
   GeminiSlotStatus,
   tierStyle,
-  useOpenOnKey,
-  VmSeats,
 } from '@/features/vm/vm-rack-blade'
 import {
   bladeState,
   vmWindows,
-  zoneOf,
   type WindowReadout,
 } from '@/features/vm/vm-rack-model'
+import { VmSeats } from '@/features/vm/vm-seats'
 import { windowTargetLabel, windowTiming } from '@/features/vm/window-timing'
 
 function MiniColumn({ w, now }: { w: WindowReadout; now: number }) {
@@ -84,14 +92,23 @@ export const VmUnit = memo(function VmUnit({
   vm,
   accounts,
   now,
+  showSlotCode = true,
+  theme = 'default',
+  selected = false,
+  onToggleSelect,
 }: {
   vm: Vm
   accounts?: UsageAccountRow[]
   now: number
+  showSlotCode?: boolean
+  theme?: VmPageTheme
+  selected?: boolean
+  onToggleSelect?: (id: string, shiftKey: boolean) => void
 }) {
-  const open = useOpenOnKey(vm)
+  const actions = useVmActions()
   const state = bladeState(vm)
-  const windows = vmWindows(vm)
+  const isOps = theme === 'ops'
+  const windows = vmWindows(vm, now)
   const ledger = vmCostLedger(vm, accounts)
   const total = ledger[ledger.length - 1]
   const geminiStatus = vm.gemini
@@ -104,26 +121,75 @@ export const VmUnit = memo(function VmUnit({
         ? geminiStatus?.authorization.text || '未授权'
         : NOTE[state]
     : NOTE[state]
+  const restricted = isRestrictedSchedule(vm)
+  const restrictedLabel = restrictionBadgeText(vm)
   return (
     <article
-      role='button'
-      tabIndex={0}
-      aria-label={`查看 ${vm.id} 详情`}
       style={tierStyle(vm)}
       className={cn(
-        'relative grid min-h-[136px] min-w-0 cursor-pointer grid-cols-[minmax(0,1fr)_auto] grid-rows-[auto_auto_1fr_auto] gap-x-2 gap-y-1 rounded-[9px] px-2.5 ps-3 pt-2 pb-1.5 shadow-[inset_0_0_0_1px_var(--hairline)] transition-colors duration-150 ease-out hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring',
+        'relative grid min-h-[136px] min-w-0 grid-cols-[minmax(0,1fr)_auto] grid-rows-[auto_auto_1fr_auto] gap-x-2 gap-y-1 px-2.5 ps-3 pt-2 pb-1.5 transition-colors duration-150 ease-out',
         "before:absolute before:top-2.5 before:left-0 before:h-3.5 before:w-0.5 before:rounded-r-[2px] before:bg-[color:var(--tc,transparent)] before:content-['']",
-        BLADE_STATE_CLASS[state],
-        zoneOf(vm) === 'off' && 'opacity-80'
+        isOps
+          ? 'rounded-[8px] border border-border bg-card hover:bg-[color:var(--ops-row-hover)]'
+          : 'rounded-[9px] shadow-[inset_0_0_0_1px_var(--hairline)] hover:bg-muted',
+        !isOps && BLADE_STATE_CLASS[state],
+        isOps &&
+          state === 'dead' &&
+          'bg-[color:color-mix(in_oklch,var(--status-bad-bg)_28%,var(--card))]',
+        vmManuallyOff(vm) && 'opacity-80',
+        selected && 'bg-primary/[0.05] ring-2 ring-primary'
       )}
-      {...open}
     >
-      <div className='col-span-2 min-w-0'>
-        <VmAccountIdentity vm={vm} />
+      <CardOverlayTrigger
+        vmId={vm.id}
+        selected={selected}
+        selectable={Boolean(onToggleSelect)}
+        onClick={(shiftKey) =>
+          onToggleSelect
+            ? onToggleSelect(vm.id, shiftKey)
+            : actions.openDetail(vm)
+        }
+      />
+      <div
+        className={cn('min-w-0', onToggleSelect ? 'col-span-1' : 'col-span-2')}
+      >
+        <VmAccountIdentity
+          vm={vm}
+          now={now}
+          showSlotCode={showSlotCode}
+          theme={theme}
+        />
       </div>
+      {onToggleSelect ? (
+        <span className='relative z-[1] shrink-0 self-start pt-0.5'>
+          <Checkbox
+            checked={selected}
+            aria-label={`选择 ${vm.name || vm.id}`}
+            onClick={(e) => {
+              e.stopPropagation()
+              onToggleSelect(vm.id, e.shiftKey)
+            }}
+          />
+        </span>
+      ) : null}
       {vm.gemini ? (
-        <div className='col-span-2 min-w-0'>
+        <div className='col-span-2 grid min-w-0 gap-0.5'>
           <GeminiSlotStatus vm={vm} inline />
+          <GeminiFamilyMiniStrip
+            vm={vm}
+            now={now}
+            theme={theme}
+            className='flex-wrap'
+          />
+        </div>
+      ) : restricted && state !== 'dead' ? (
+        <div className='col-span-2 min-w-0'>
+          <span
+            className='inline-flex max-w-full items-center truncate rounded bg-[color:var(--status-caution-bg)] px-1.5 py-0.5 text-[10px] font-medium text-[color:var(--status-caution)]'
+            title={`受限 · ${restrictedLabel || '受限'}`}
+          >
+            受限 · {restrictedLabel || '受限'}
+          </span>
         </div>
       ) : null}
       {state === 'live' && windows.length > 0 ? (
@@ -167,7 +233,7 @@ export const VmUnit = memo(function VmUnit({
           </span>
         </span>
       ) : null}
-      <div className='hairline-t col-span-2 mt-0.5 flex items-center gap-1 pt-1 text-[10.5px] text-muted-foreground'>
+      <div className='hairline-t col-span-2 mt-0.5 flex min-w-0 items-center gap-1 pt-1 text-[10.5px] text-muted-foreground'>
         <VmSeats vm={vm} compact />
         <BladeControls vm={vm} />
       </div>

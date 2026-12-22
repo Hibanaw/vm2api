@@ -3,12 +3,12 @@ import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
 import { fmtNum, fmtUsd } from '@/lib/format'
-import type { VmKind } from '@/lib/vm-kind'
 import { useVmIndex } from '@/hooks/use-vm-index'
 import { Button } from '@/components/ui/button'
 import {
   Table,
   TableBody,
+  TableCaption,
   TableCell,
   TableHead,
   TableHeader,
@@ -20,18 +20,42 @@ import { TableSkeleton } from '@/components/page-skeletons'
 import { SlotIdentity } from '@/components/platform-chip'
 import { QueryGate } from '@/components/query-gate'
 import { StatCard } from '@/components/stat-card'
+import { meQueryOptions } from '@/features/auth/queries'
 import { billingQueryOptions } from '@/features/billing/queries'
+import { geminiInventoryOptions } from '@/features/import/gemini-operations'
 import { CragShopLink } from '@/features/vm/crag-license-editor'
-import { emptyTotals, splitBilling } from './split'
+import { geminiSlot } from '@/features/vm/gemini-slot'
+import { type BillingPlatform, emptyTotals, splitBilling } from './split'
 
-type PlatformFilter = 'all' | VmKind
+type PlatformFilter = 'all' | BillingPlatform
 
 export function BillingPage() {
   const [groupBy, setGroupBy] = useState<'vm' | 'key'>('vm')
   const [platform, setPlatform] = useState<PlatformFilter>('all')
   const q = useQuery(billingQueryOptions(groupBy))
-  const { vms } = useVmIndex()
-  const items = q.data?.items || []
+  const me = useQuery(meQueryOptions())
+  const isAdmin = me.data?.role === 'admin' || me.data?.role === 'super'
+  const gemini = useQuery({
+    ...geminiInventoryOptions(),
+    enabled: isAdmin,
+    retry: false,
+  })
+  const { vms: baseVms } = useVmIndex()
+  const vms = useMemo(() => {
+    const envs =
+      gemini.data?.available && Array.isArray(gemini.data?.environments)
+        ? gemini.data.environments
+        : []
+    if (!envs.length) return baseVms
+    const map = new Map(baseVms instanceof Map ? baseVms : [])
+    for (const env of envs) {
+      const slot = geminiSlot(env, gemini.data)
+      map.set(slot.id, slot)
+      map.set(`gemini:${slot.id}`, slot)
+    }
+    return map
+  }, [baseVms, gemini.data])
+  const items = useMemo(() => q.data?.items || [], [q.data?.items])
 
   const split = useMemo(
     () => splitBilling(items, groupBy, vms),
@@ -46,7 +70,9 @@ export function BillingPage() {
     groupBy === 'vm' && platform !== 'all'
       ? platform === 'codex'
         ? split.gpt
-        : split.claude
+        : platform === 'gemini'
+          ? split.gemini
+          : split.claude
       : q.data?.totals || emptyTotals()
 
   return (
@@ -54,49 +80,66 @@ export function BillingPage() {
       title={VIEW_TITLES.billing}
       description='当前日志保留窗口内的请求、成功、失败和费用。保留时间在设置的日志保留页调整。'
       extra={
-        <div className='flex flex-wrap gap-2'>
+        <div className='flex flex-wrap items-center gap-2'>
           <CragShopLink />
-          <Button
-            size='sm'
-            variant={groupBy === 'vm' ? 'default' : 'outline'}
-            onClick={() => setGroupBy('vm')}
+          <div
+            role='group'
+            aria-label='统计分组'
+            className='flex flex-wrap gap-1.5'
           >
-            按虚拟机
-          </Button>
-          <Button
-            size='sm'
-            variant={groupBy === 'key' ? 'default' : 'outline'}
-            onClick={() => {
-              setGroupBy('key')
-              setPlatform('all')
-            }}
-          >
-            按密钥
-          </Button>
+            <Button
+              size='sm'
+              variant={groupBy === 'vm' ? 'default' : 'outline'}
+              aria-pressed={groupBy === 'vm'}
+              onClick={() => setGroupBy('vm')}
+            >
+              按虚拟机
+            </Button>
+            <Button
+              size='sm'
+              variant={groupBy === 'key' ? 'default' : 'outline'}
+              aria-pressed={groupBy === 'key'}
+              onClick={() => {
+                setGroupBy('key')
+                setPlatform('all')
+              }}
+            >
+              按密钥
+            </Button>
+          </div>
           {groupBy === 'vm' ? (
-            <>
-              <Button
-                size='sm'
-                variant={platform === 'all' ? 'default' : 'outline'}
-                onClick={() => setPlatform('all')}
-              >
-                全部
-              </Button>
-              <Button
-                size='sm'
-                variant={platform === 'claude' ? 'default' : 'outline'}
-                onClick={() => setPlatform('claude')}
-              >
-                Claude
-              </Button>
-              <Button
-                size='sm'
-                variant={platform === 'codex' ? 'default' : 'outline'}
-                onClick={() => setPlatform('codex')}
-              >
-                GPT
-              </Button>
-            </>
+            <div
+              role='group'
+              aria-label='平台筛选'
+              className='flex flex-wrap gap-1.5'
+            >
+              {(
+                [
+                  ['all', '全部'],
+                  ['claude', 'Claude'],
+                  ['codex', 'GPT'],
+                  ['gemini', 'Gemini'],
+                ] as const
+              ).map(([value, label]) => {
+                const active = platform === value
+                return (
+                  <Button
+                    key={value}
+                    size='sm'
+                    variant={active ? 'secondary' : 'outline'}
+                    aria-pressed={active}
+                    className={
+                      active
+                        ? 'border border-primary/40 bg-primary/10 text-primary hover:bg-primary/15'
+                        : undefined
+                    }
+                    onClick={() => setPlatform(value)}
+                  >
+                    {label}
+                  </Button>
+                )
+              })}
+            </div>
           ) : null}
         </div>
       }
@@ -120,7 +163,7 @@ export function BillingPage() {
             <h2 className='mb-2 text-sm font-medium'>
               平台费用对比（不受平台筛选影响）
             </h2>
-            <div className='grid gap-3 sm:grid-cols-2'>
+            <div className='grid gap-3 sm:grid-cols-3'>
               <StatCard
                 label='Claude 费用'
                 value={fmtUsd(split.claude.cost_usd)}
@@ -130,6 +173,11 @@ export function BillingPage() {
                 label='GPT 费用'
                 value={fmtUsd(split.gpt.cost_usd)}
                 hint={`${fmtNum(split.gpt.requests)} 请求`}
+              />
+              <StatCard
+                label='Gemini 费用'
+                value={fmtUsd(split.gemini.cost_usd)}
+                hint={`${fmtNum(split.gemini.requests)} 请求`}
               />
             </div>
           </section>
@@ -143,48 +191,131 @@ export function BillingPage() {
             }
           />
         ) : (
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>{groupBy === 'vm' ? '账号' : '密钥'}</TableHead>
-                <TableHead>请求</TableHead>
-                <TableHead>成功</TableHead>
-                <TableHead>失败</TableHead>
-                <TableHead>输入 token</TableHead>
-                <TableHead>输出 token</TableHead>
-                <TableHead>费用</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {visible.map((item) => {
+          <>
+            <ul
+              aria-label={
+                groupBy === 'vm' ? '按虚拟机计费明细' : '按密钥计费明细'
+              }
+              className='space-y-2 sm:hidden'
+            >
+              {visible.map((item, index) => {
                 const id =
                   groupBy === 'vm' ? item.row.vm_id : item.row.api_key_id
                 return (
-                  <TableRow key={id || 'none'}>
-                    <TableCell>
-                      {groupBy === 'vm' && id ? (
-                        <Link
-                          to='/vm/$id'
-                          params={{ id }}
-                          className='inline-flex min-w-0 hover:underline'
-                        >
-                          <SlotIdentity vm={item.vm} vmId={id} />
-                        </Link>
-                      ) : (
-                        id || '—'
-                      )}
-                    </TableCell>
-                    <TableCell>{fmtNum(item.row.requests)}</TableCell>
-                    <TableCell>{fmtNum(item.row.ok)}</TableCell>
-                    <TableCell>{fmtNum(item.row.fail)}</TableCell>
-                    <TableCell>{fmtNum(item.row.tokens_in)}</TableCell>
-                    <TableCell>{fmtNum(item.row.tokens_out)}</TableCell>
-                    <TableCell>{fmtUsd(item.row.cost_usd)}</TableCell>
-                  </TableRow>
+                  <li
+                    key={`${id || 'none'}-${index}`}
+                    className='space-y-2 rounded-lg border bg-card p-3 text-sm'
+                  >
+                    <div className='flex items-center justify-between gap-2'>
+                      <span className='min-w-0 font-medium'>
+                        {groupBy === 'vm' && id ? (
+                          item.kind === 'gemini' || id.startsWith('gemini:') ? (
+                            <Link
+                              to='/vm'
+                              className='inline-flex min-w-0 hover:underline'
+                            >
+                              <SlotIdentity vm={item.vm} vmId={id} />
+                            </Link>
+                          ) : (
+                            <Link
+                              to='/vm/$id'
+                              params={{ id }}
+                              className='inline-flex min-w-0 hover:underline'
+                            >
+                              <SlotIdentity vm={item.vm} vmId={id} />
+                            </Link>
+                          )
+                        ) : (
+                          id || '—'
+                        )}
+                      </span>
+                      <span className='shrink-0 font-semibold tabular-nums'>
+                        {fmtUsd(item.row.cost_usd)}
+                      </span>
+                    </div>
+                    <dl className='grid grid-cols-3 gap-x-3 gap-y-1.5 text-xs tabular-nums'>
+                      <div>
+                        <dt className='text-muted-foreground'>请求</dt>
+                        <dd>{fmtNum(item.row.requests)}</dd>
+                      </div>
+                      <div>
+                        <dt className='text-muted-foreground'>成功 / 失败</dt>
+                        <dd>
+                          {fmtNum(item.row.ok)} / {fmtNum(item.row.fail)}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className='text-muted-foreground'>输入 / 输出</dt>
+                        <dd>
+                          {fmtNum(item.row.tokens_in)} /{' '}
+                          {fmtNum(item.row.tokens_out)}
+                        </dd>
+                      </div>
+                    </dl>
+                  </li>
                 )
               })}
-            </TableBody>
-          </Table>
+            </ul>
+            <div className='hidden sm:block'>
+              <Table>
+                <TableCaption className='sr-only'>
+                  {groupBy === 'vm' ? '按虚拟机计费明细' : '按密钥计费明细'}
+                </TableCaption>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead scope='col'>
+                      {groupBy === 'vm' ? '账号' : '密钥'}
+                    </TableHead>
+                    <TableHead scope='col'>请求</TableHead>
+                    <TableHead scope='col'>成功</TableHead>
+                    <TableHead scope='col'>失败</TableHead>
+                    <TableHead scope='col'>输入 token</TableHead>
+                    <TableHead scope='col'>输出 token</TableHead>
+                    <TableHead scope='col'>费用</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {visible.map((item, index) => {
+                    const id =
+                      groupBy === 'vm' ? item.row.vm_id : item.row.api_key_id
+                    return (
+                      <TableRow key={`${id || 'none'}-${index}`}>
+                        <TableCell>
+                          {groupBy === 'vm' && id ? (
+                            item.kind === 'gemini' ||
+                            id.startsWith('gemini:') ? (
+                              <Link
+                                to='/vm'
+                                className='inline-flex min-w-0 hover:underline'
+                              >
+                                <SlotIdentity vm={item.vm} vmId={id} />
+                              </Link>
+                            ) : (
+                              <Link
+                                to='/vm/$id'
+                                params={{ id }}
+                                className='inline-flex min-w-0 hover:underline'
+                              >
+                                <SlotIdentity vm={item.vm} vmId={id} />
+                              </Link>
+                            )
+                          ) : (
+                            id || '—'
+                          )}
+                        </TableCell>
+                        <TableCell>{fmtNum(item.row.requests)}</TableCell>
+                        <TableCell>{fmtNum(item.row.ok)}</TableCell>
+                        <TableCell>{fmtNum(item.row.fail)}</TableCell>
+                        <TableCell>{fmtNum(item.row.tokens_in)}</TableCell>
+                        <TableCell>{fmtNum(item.row.tokens_out)}</TableCell>
+                        <TableCell>{fmtUsd(item.row.cost_usd)}</TableCell>
+                      </TableRow>
+                    )
+                  })}
+                </TableBody>
+              </Table>
+            </div>
+          </>
         )}
       </QueryGate>
     </PageHeader>

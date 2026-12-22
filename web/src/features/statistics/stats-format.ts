@@ -129,13 +129,35 @@ export type SessionDisplay = {
 const LIVE_WINDOW_MS = 60_000
 
 /**
- * hub `getSessionDisplayStatus` 的 vm2api 版。vm2api 只在请求完成时落库，没有「进行中 / 初始化」，
- * 所以按最后一次请求区分：失败 → FAIL；1 分钟内刚完成 → LIVE；其余 IDLE。
+ * hub `getSessionDisplayStatus` 的 vm2api 版。`/usage-logs/active-sessions` 会叠加 `LiveLogCache`
+ * 的 `in_progress` / `inflight_count`；流式进行中优先显示 LIVE，其余按最后一次完成请求区分 FAIL / LIVE / IDLE。
  */
 export function sessionDisplay(
-  session: { lastStatus: number | null; lastAt: string },
+  session: {
+    lastStatus: number | null
+    lastAt: string
+    in_progress?: boolean
+    inProgress?: boolean
+    inflight_count?: number
+    inflightCount?: number
+  },
   now: number = Date.now()
 ): SessionDisplay {
+  const rawCount = session.inflight_count ?? session.inflightCount
+  const inflightCount =
+    typeof rawCount === 'number' && Number.isFinite(rawCount) && rawCount > 0
+      ? Math.trunc(rawCount)
+      : 0
+  const flag = session.in_progress ?? session.inProgress
+  if (flag === true || (flag !== false && inflightCount > 0)) {
+    return {
+      label: 'LIVE',
+      tooltip:
+        inflightCount > 1 ? `有请求进行中 ×${inflightCount}` : '有请求进行中',
+      color: 'text-emerald-500 dark:text-emerald-400',
+      pulse: true,
+    }
+  }
   if (session.lastStatus != null && session.lastStatus >= 400) {
     return {
       label: 'FAIL',
@@ -159,4 +181,17 @@ export function sessionDisplay(
     color: 'text-muted-foreground/50',
     pulse: false,
   }
+}
+
+export const COARSE_TAP =
+  'relative pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
+
+export function cacheHitClass(pct: number) {
+  if (pct >= 85) return 'text-green-600 dark:text-green-400'
+  if (pct >= 60) return 'text-yellow-600 dark:text-yellow-400'
+  return 'text-orange-600 dark:text-orange-400'
+}
+
+export function formatTtft(ms: number | null) {
+  return ms && ms > 0 ? `${Math.round(ms).toLocaleString()} ms` : '-'
 }

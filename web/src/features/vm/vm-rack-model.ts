@@ -1,29 +1,40 @@
+import type { PoolAvailabilityState } from '@/types/panel-pools'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
-import { usedPctOf } from '@/lib/format'
+import { expiresAtToMs } from '@/lib/fable-status'
+import { pct } from '@/lib/format'
 import { windowProbed } from '@/lib/pool-quota'
 import { isCodexVm } from '@/lib/vm-kind'
-import { fleetGroup, type FleetGroup } from '@/lib/vm-status'
-import { vmCostLedger, type VmLedgerRow } from '@/lib/vm-usage'
+import {
+  availabilityStateOf,
+  fleetGroup,
+  isRestrictedSchedule,
+  vmCredDead,
+  type FleetGroup,
+} from '@/lib/vm-status'
+import {
+  sumVmLifetimeUsage,
+  vmCostLedger,
+  type VmLedgerRow,
+} from '@/lib/vm-usage'
 import { fableRow } from '@/features/vm/usage-meter'
 
 /**
- * 状态分区。机架内按它分段，顶部构成条用它筛选。
- * `bad`、`revoke` 与其余「不可调度」合成一区：都要人工处理后再调度开，
- * 分开只会让运维多扫一段。
+ * 顶层二态分区（可用 / 不可用）：
+ * 受限（会话占位已满 / 429 / 额度触线 / 冷却 / 熔断 / 休息时段）保留在「可用」内自动沉底，不拆独立区。
  */
-export type VmZone =
-  | 'pool'
-  | 'host_verified'
-  | 'pending'
-  | 'host_failed'
-  | 'restricted'
-  | 'off'
-  | 'none'
-  | 'dead'
-export type VmZoneFilter = VmZone | 'all'
+export type VmZone = PoolAvailabilityState
 
-export type ZoneDef = {
+/** 看板按三态计数：「可用」再分出受限。 */
+export const VM_STATES = {
+  normal: { label: '正常', tone: 'ok' },
+  restricted: { label: '受限', tone: 'warn' },
+  unavailable: { label: '不可用', tone: 'bad' },
+} as const
+export type VmListState = keyof typeof VM_STATES
+export type VmZoneFilter = VmZone | VmListState | 'all'
+
+type ZoneDef = {
   key: VmZone
   label: string
   hint: string
@@ -32,89 +43,40 @@ export type ZoneDef = {
   color: string
 }
 
-export const GEMINI_EVIDENCE_ZONES = [
-  {
-    key: 'host_verified',
-    label: '宿主推理成功',
-    hint: '最近一次宿主推理成功，不代表公共 API 端到端验证',
-    tone: 'ok',
-    color: 'var(--status-ok-solid)',
-  },
-  {
-    key: 'pending',
-    label: '待验证',
-    hint: '授权中，或候选条件已满足但未观察到宿主推理成功',
-    tone: 'none',
-    color: 'var(--status-none)',
-  },
-  {
-    key: 'host_failed',
-    label: '宿主推理失败',
-    hint: '最近一次宿主推理失败，不代表已配置凭证失效',
-    tone: 'warn',
-    color: 'var(--status-warn-solid)',
-  },
-] as const satisfies readonly ZoneDef[]
-
 export const ZONES: readonly ZoneDef[] = [
   {
-    key: 'pool',
-    label: '在池',
-    hint: '正在接单',
+    key: 'available',
+    label: '可用',
+    hint: '可参与调度；受限槽位保留在可用底部并标注原因',
     tone: 'ok',
     color: 'var(--status-ok-solid)',
   },
-  ...GEMINI_EVIDENCE_ZONES,
   {
-    key: 'restricted',
-    label: '受限',
-    hint: '冷却、熔断或窗口将满，自动出池',
-    tone: 'warn',
-    color: 'var(--status-warn-solid)',
-  },
-  {
-    key: 'off',
-    label: '关闭调用',
-    hint: '人工关掉了调度',
-    tone: 'off',
-    color: 'var(--status-none)',
-  },
-  {
-    key: 'none',
-    label: '未使用',
-    hint: '无凭证',
-    tone: 'none',
-    color: 'color-mix(in oklch, var(--status-none) 55%, transparent)',
-  },
-  {
-    key: 'dead',
-    label: '不可调度',
-    hint: '凭证失效、组织禁用或配置错误，需人工处理；最近坏的在前',
+    key: 'unavailable',
+    label: '不可用',
+    hint: '调度关、无凭证或失效，需人工处理',
     tone: 'bad',
     color: 'var(--status-bad-solid)',
   },
 ]
 
-export function zoneOfGroup(group: FleetGroup): VmZone {
-  return group === 'bad' || group === 'revoke' || group === 'unschedulable'
-    ? 'dead'
-    : group
+export function zoneOf(vm: Vm): VmZone {
+  return availabilityStateOf(vm)
 }
 
-export function zoneOf(vm: Vm): VmZone {
-  return zoneOfGroup(fleetGroup(vm))
+export function vmListState(vm: Vm): VmListState {
+  if (zoneOf(vm) === 'unavailable') return 'unavailable'
+  return isRestrictedSchedule(vm) ? 'restricted' : 'normal'
+}
+
+export function matchesZone(vm: Vm, filter: VmZoneFilter): boolean {
+  return filter === 'all' || zoneOf(vm) === filter || vmListState(vm) === filter
 }
 
 export function emptyZoneCounts(): Record<VmZone, number> {
   return {
-    pool: 0,
-    restricted: 0,
-    off: 0,
-    none: 0,
-    dead: 0,
-    host_verified: 0,
-    pending: 0,
-    host_failed: 0,
+    available: 0,
+    unavailable: 0,
   }
 }
 
@@ -147,23 +109,69 @@ function clampCodexPercent(value: unknown): number | null {
   return Math.max(0, Math.min(100, n))
 }
 
-function hasCustomCodexWindows(vm: Vm): boolean {
+function hasFiniteNumber(value: unknown): boolean {
+  if (value == null || value === '') return false
+  return Number.isFinite(Number(value))
+}
+
+function hasResetValue(value: unknown): boolean {
+  if (value == null) return false
+  if (typeof value === 'string') return value.trim().length > 0
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0
+  return Boolean(value)
+}
+
+function hasCodexStandardWindowData(vm: Vm, key: '5h' | '7d'): boolean {
   const rows = vm.codex_usage?.windows
-  return Boolean(
-    isCodexVm(vm) &&
-    Array.isArray(rows) &&
-    rows.length > 0 &&
-    rows.some((w) => w?.id && w.id !== '5h' && w.id !== '7d')
+  const row = Array.isArray(rows) ? rows.find((w) => w?.id === key) : undefined
+  const ratio =
+    vm.codex_usage?.quota?.[`utilization_${key}`] ?? vm[`utilization_${key}`]
+  const reset =
+    row?.reset_at ??
+    vm.codex_usage?.quota?.[`reset_${key}`] ??
+    vm[`reset_${key}`]
+  return (
+    clampCodexPercent(row?.used_percent) != null ||
+    hasFiniteNumber(ratio) ||
+    hasResetValue(reset) ||
+    hasFiniteNumber(row?.reset_after_seconds)
   )
 }
 
-/** 5H → 7D → Fable；Codex 若含非 5h/7d 实际周期（如 24h）则按实际窗口展示；Gemini API Key 无订阅窗口。 */
-export function vmWindows(vm: Vm): WindowReadout[] {
+export type CodexWindowMode = 'custom' | 'weekly_only' | 'standard'
+
+/** 仅有 5H 或尚无读数时，列表保留两格，但分区摘要不能据此确认双窗口。 */
+export function codexWindowEvidence(vm: Vm): CodexWindowMode | 'unconfirmed' {
+  const rows = vm.codex_usage?.windows
+  if (
+    Array.isArray(rows) &&
+    rows.some((w) => w?.id && w.id !== '5h' && w.id !== '7d')
+  ) {
+    return 'custom'
+  }
+  if (!hasCodexStandardWindowData(vm, '7d')) return 'unconfirmed'
+  return hasCodexStandardWindowData(vm, '5h') ? 'standard' : 'weekly_only'
+}
+
+/**
+ * 判定 Codex 槽位的窗口展示形态（各列表、详情、额度面板共用）：
+ * - `'custom'`：含非 5h/7d 的自定义周期（如 24h），按实际窗口展示；
+ * - `'weekly_only'`：仅探测到 7d 有数据、5h 无数据（如 pro/prolite 单周号），只展示 7d；
+ * - `'standard'`：双窗口（5h + 7d）、仅 5h 有数据，或 5h/7d 均未探测的新账号，保持 5h + 7d 两格。
+ */
+export function codexWindowMode(vm: Vm): CodexWindowMode {
+  if (!isCodexVm(vm)) return 'standard'
+  const evidence = codexWindowEvidence(vm)
+  return evidence === 'unconfirmed' ? 'standard' : evidence
+}
+
+/** 5H → 7D → Fable；Codex 若为自定义周期（如 24h）或仅探测到 7d 的单周号则只按实际窗口展示；Gemini API Key 无订阅窗口。 */
+export function vmWindows(vm: Vm, now = 0): WindowReadout[] {
+  if (vm.gemini?.auth_method === 'api_key') return []
   const policy = vm.quota_policy ?? vm.openai_quota_policy
-  const limits = { '5h': policy?.limit_5h, '7d': policy?.limit_7d }
   const quotaLimit = (key: string) => {
     if (!vm.has_token || (key !== '5h' && key !== '7d')) return {}
-    const limit = limits[key]
+    const limit = key === '5h' ? policy?.limit_5h : policy?.limit_7d
     return {
       limitPct:
         limit != null && Number.isFinite(limit)
@@ -171,66 +179,54 @@ export function vmWindows(vm: Vm): WindowReadout[] {
           : 100,
     }
   }
-  if (vm.gemini) {
-    if (vm.gemini.auth_method === 'api_key') return []
-    const probed = (w: '5h' | '7d') =>
-      vm.has_token && windowProbed(vm, w) ? usedPctOf(vm, w) : null
-    return [
-      {
-        key: '5h',
-        label: '5H',
-        pct: probed('5h'),
-        note: null,
-        reset: vm.reset_5h,
-        ...quotaLimit('5h'),
-      },
-      {
-        key: '7d',
-        label: '7D',
-        pct: probed('7d'),
-        note: null,
-        reset: vm.reset_7d,
-        ...quotaLimit('7d'),
-      },
-    ]
+  const codex = isCodexVm(vm) ? vm.codex_usage : undefined
+  const mode = codexWindowMode(vm)
+  const read = (w: WindowReadout): WindowReadout => {
+    const reset = expiresAtToMs(w.reset)
+    if (w.pct != null && reset > 0 && reset <= now) {
+      return { ...w, pct: null, reset: null, note: '待刷新' }
+    }
+    return w
   }
-  if (hasCustomCodexWindows(vm)) {
-    return (vm.codex_usage?.windows || []).map((w) => {
+  if (mode === 'custom') {
+    const rows = codex?.windows ?? []
+    const distinct = new Map(rows.map((row) => [row.id || row.label, row]))
+    return Array.from(distinct.values(), (w) => {
       const id = String(w.id || w.label || 'window')
-      const pct = vm.has_token ? clampCodexPercent(w.used_percent) : null
-      return {
+      return read({
         key: id,
         label: String(w.label || id).toUpperCase(),
-        pct,
+        pct: vm.has_token ? clampCodexPercent(w.used_percent) : null,
         note: null,
         reset:
           w.reset_at ??
           (id === '5h' ? vm.reset_5h : id === '7d' ? vm.reset_7d : null),
         windowMinutes: w.window_minutes ?? null,
         ...quotaLimit(id),
-      }
+      })
     })
   }
-  const probed = (w: '5h' | '7d') =>
-    vm.has_token && windowProbed(vm, w) ? usedPctOf(vm, w) : null
-  const windows: WindowReadout[] = [
-    {
-      key: '5h',
-      label: '5H',
-      pct: probed('5h'),
+  const standardKeys: readonly ('5h' | '7d')[] =
+    mode === 'weekly_only' ? ['7d'] : ['5h', '7d']
+  const windows = standardKeys.map((key) => {
+    const row = codex?.windows?.find((w) => w.id === key)
+    const ratio =
+      codex?.quota?.[`utilization_${key}`] ?? vm[`utilization_${key}`]
+    const percent =
+      clampCodexPercent(row?.used_percent) ??
+      (ratio != null && Number.isFinite(ratio) ? pct(ratio) : null)
+    return read({
+      key,
+      label: key.toUpperCase(),
+      pct: vm.has_token ? percent : null,
       note: null,
-      reset: vm.reset_5h,
-      ...quotaLimit('5h'),
-    },
-    {
-      key: '7d',
-      label: '7D',
-      pct: probed('7d'),
-      note: null,
-      reset: vm.reset_7d,
-      ...quotaLimit('7d'),
-    },
-  ]
+      reset:
+        row?.reset_at ?? codex?.quota?.[`reset_${key}`] ?? vm[`reset_${key}`],
+      windowMinutes: row?.window_minutes ?? null,
+      ...quotaLimit(key),
+    })
+  })
+  if (vm.gemini || codex) return windows
   const fable = fableRow(vm)
   if (fable) {
     windows.push({
@@ -251,20 +247,15 @@ export function vmWindows(vm: Vm): WindowReadout[] {
 export type BladeState = 'live' | 'dead' | 'vacant' | 'unprobed'
 
 export function bladeState(vm: Vm): BladeState {
-  const zone = zoneOf(vm)
-  if (zone === 'dead') return 'dead'
-  if (zone === 'none' || !vm.has_token) return 'vacant'
+  if (vmCredDead(vm)) return 'dead'
+  if (!vm.has_token) return 'vacant'
   if (vm.gemini) {
     if (vm.gemini.auth_method === 'api_key') return 'live'
     return windowProbed(vm, '5h') || windowProbed(vm, '7d')
       ? 'live'
       : 'unprobed'
   }
-  const anyCodex = Boolean(
-    vm.codex_usage?.windows?.some(
-      (w) => clampCodexPercent(w.used_percent) != null
-    )
-  )
+  const anyCodex = isCodexVm(vm) && vmWindows(vm).some((w) => w.pct != null)
   if (!windowProbed(vm, '5h') && !windowProbed(vm, '7d') && !anyCodex)
     return 'unprobed'
   return 'live'
@@ -272,7 +263,7 @@ export function bladeState(vm: Vm): BladeState {
 
 // ---------- 机架 ----------
 
-export type RackZone = { zone: ZoneDef; vms: Vm[] }
+type RackZone = { zone: ZoneDef; vms: Vm[] }
 
 export type Rack = {
   /** 节点 id；本机为 null。 */
@@ -290,7 +281,7 @@ export type Rack = {
 export function buildRacks(vms: Vm[], filter: VmZoneFilter = 'all'): Rack[] {
   const byNode = new Map<string | null, Vm[]>()
   for (const vm of vms) {
-    if (filter !== 'all' && zoneOf(vm) !== filter) continue
+    if (!matchesZone(vm, filter)) continue
     const id = vm.node_id || null
     const list = byNode.get(id)
     if (list) list.push(vm)
@@ -303,10 +294,18 @@ export function buildRacks(vms: Vm[], filter: VmZoneFilter = 'all'): Rack[] {
       label: nodeId
         ? list.find((vm) => vm.node_name)?.node_name || nodeId
         : '本机',
-      zones: ZONES.map((zone) => ({
-        zone,
-        vms: list.filter((vm) => zoneOf(vm) === zone.key),
-      })).filter((z) => z.vms.length),
+      zones: ZONES.map((zone) => {
+        const zoneList = list.filter((vm) => zoneOf(vm) === zone.key)
+        if (zone.key === 'available') {
+          // 强不变量：「可用」区内受限槽位始终自动沉底，不破坏各自相对次序。
+          const unrestricted = zoneList.filter(
+            (vm) => !isRestrictedSchedule(vm)
+          )
+          const restricted = zoneList.filter((vm) => isRestrictedSchedule(vm))
+          return { zone, vms: [...unrestricted, ...restricted] }
+        }
+        return { zone, vms: zoneList }
+      }).filter((z) => z.vms.length),
       vms: list,
     })
   }
@@ -319,10 +318,29 @@ export function buildRacks(vms: Vm[], filter: VmZoneFilter = 'all'): Rack[] {
   )
 }
 
-export type RackTotals = {
+/** GPT 的会话窗口会在请求结束后保留，不能用 session_active 代替在途请求。 */
+export function rackCapacity(vm: Vm) {
+  if (!vm.gemini && isCodexVm(vm)) {
+    const max = vm.max_concurrency
+    if (max == null || !Number.isSafeInteger(max) || max <= 0) return null
+    const n = vm.inflight
+    const used = n != null && Number.isSafeInteger(n) && n >= 0 ? n : null
+    return { kind: 'codex' as const, used, max }
+  }
+  if (vm.seats_max == null) return null
+  return {
+    kind: vm.gemini ? ('gemini' as const) : ('claude' as const),
+    used:
+      vm.gemini && vm.seats_used == null ? null : Number(vm.seats_used) || 0,
+    max: vm.seats_max,
+  }
+}
+
+type RackTotals = {
   groups: Record<FleetGroup, number>
   seatsUsed: number
   seatsMax: number
+  seatsUnknown: number
   /** 5H / 7D / 总计，逐行与单台 `vmCostLedger` 同口径相加。 */
   ledger: VmLedgerRow[]
 }
@@ -333,45 +351,37 @@ export function rackTotals(
 ): RackTotals {
   const t: RackTotals = {
     groups: {
-      pool: 0,
-      restricted: 0,
-      off: 0,
-      none: 0,
-      bad: 0,
-      revoke: 0,
-      unschedulable: 0,
-      host_verified: 0,
-      pending: 0,
-      host_failed: 0,
+      available: 0,
+      unavailable: 0,
     },
     seatsUsed: 0,
     seatsMax: 0,
+    seatsUnknown: 0,
     ledger: [],
   }
-  const seenAccounts = new Set<string>()
   for (const vm of vms) {
     t.groups[fleetGroup(vm)] += 1
-    if (vm.seats_max != null) {
-      t.seatsUsed += Number(vm.seats_used) || 0
-      t.seatsMax += Number(vm.seats_max) || 0
+    const capacity = rackCapacity(vm)
+    if (capacity) {
+      if (capacity.used == null) t.seatsUnknown++
+      t.seatsUsed += capacity.used ?? 0
+      t.seatsMax += capacity.max
     }
-    const rows = vmCostLedger(vm, accounts)
-    const accountKey = isCodexVm(vm)
-      ? `openai:${vm.org_uuid || vm.id}`
-      : vm.account_uuid || vm.id
-    const countTotal = !vm.lifetime_usage || !seenAccounts.has(accountKey)
-    if (vm.lifetime_usage) seenAccounts.add(accountKey)
-    const mixed = rows.map(({ note: _note, ...r }) =>
-      r.key === 'total' ? { ...r, label: '总费用' } : r
-    )
+    const mixed = vmCostLedger(vm, accounts).slice(0, 2)
     t.ledger = t.ledger.length
       ? t.ledger.map((r, i) => ({
           ...r,
-          cost: r.cost + (r.key === 'total' && !countTotal ? 0 : mixed[i].cost),
-          tokens:
-            r.tokens + (r.key === 'total' && !countTotal ? 0 : mixed[i].tokens),
+          cost: r.cost + mixed[i].cost,
+          tokens: r.tokens + mixed[i].tokens,
         }))
       : mixed
+  }
+  if (vms.length) {
+    t.ledger.push({
+      key: 'total',
+      label: '总费用',
+      ...sumVmLifetimeUsage(vms, accounts),
+    })
   }
   return t
 }

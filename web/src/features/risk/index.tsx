@@ -1,41 +1,59 @@
-import { useCallback, useState } from 'react'
+import { Suspense, lazy, useCallback, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useBlocker, useNavigate, useSearch } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
 import type { UsageLogRow } from '@/types/panel-usage-logs'
-import { Activity, ScanText, ShieldCheck } from 'lucide-react'
+import {
+  Activity,
+  ChevronRight,
+  ShieldBan,
+  SlidersHorizontal,
+} from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
+import { Skeleton } from '@/components/ui/skeleton'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { PageHeader } from '@/components/page-header'
 import { StatusMark } from '@/components/status-mark'
+import type { DetailState } from '@/features/logs/log-detail/log-detail-dialog'
+import { RiskBansView } from './bans-view'
+import { RiskLogsView } from './logs-view'
 import {
-  type DetailState,
-  LogDetailDialog,
-} from '@/features/logs/log-detail/log-detail-dialog'
-import { AccountScopeSettings } from './account-scope'
-import { Panel } from './blocks'
-import { DistillSettings } from './distill-settings'
-import { HardRegexSettings } from './hard-regex-settings'
-import { JevUsagePanel } from './jev-usage'
-import {
-  PREFLIGHT_RULES,
-  type PreflightRule,
+  type PolicySection,
   type RiskView,
+  countActiveBans,
   riskSearch,
 } from './model'
-import { ModelSettings } from './model-settings'
-import {
-  distillQueryOptions,
-  jevInterceptQueryOptions,
-  refusalGuardsQueryOptions,
-} from './queries'
-import { RefusalSettings } from './refusal-settings'
-import { RiskStatus } from './status-panel'
+import { RiskPolicyView } from './policy-view'
+import { jevInterceptQueryOptions, refusalGuardsQueryOptions } from './queries'
+
+// LogDetailDialog 含 3200+ 行详情视图，只在点开某条请求时按需加载（§4.6 ③）。
+const LazyLogDetailDialog = lazy(() =>
+  import('@/features/logs/log-detail/log-detail-dialog').then((m) => ({
+    default: m.LogDetailDialog,
+  }))
+)
 
 const PAGES = [
-  { id: 'preflight', label: '前置', icon: ShieldCheck, hint: '硬规则与封禁' },
-  { id: 'jev', label: 'Jev', icon: ScanText, hint: '模型与降级策略' },
-  { id: 'status', label: '状态', icon: Activity, hint: '统计与日志' },
+  {
+    id: 'logs',
+    label: '聚合观察日志',
+    icon: Activity,
+    hint: '集群统计、400 回填与行内处置',
+  },
+  {
+    id: 'bans',
+    label: '封禁与自动规则',
+    icon: ShieldBan,
+    hint: '设备/会话封禁与动态规则库',
+  },
+  {
+    id: 'policy',
+    label: '极简策略配置',
+    icon: SlidersHorizontal,
+    hint: 'Tier 1 → Tier 2 → Tier 3',
+  },
 ] as const
 
 const STATE_TONE = {
@@ -53,56 +71,56 @@ function ruleTone(enabled: boolean | undefined, error: boolean) {
 }
 
 export function RiskAuditPage() {
-  const { view = 'status', rule = 'distill' } = useSearch({
+  const { view = 'logs', section } = useSearch({
     from: '/_authenticated/risk',
   })
   const navigate = useNavigate({ from: '/risk' })
-  const [scopeDirty, setScopeDirty] = useState(false)
-  const [ruleDirty, setRuleDirty] = useState(false)
-  const [modelDirty, setModelDirty] = useState(false)
-  const [routingDirty, setRoutingDirty] = useState(false)
-  const [focusRule, setFocusRule] = useState<string | null>(null)
+  const [policyDirty, setPolicyDirty] = useState(false)
+  const [focusRule] = useState<string | null>(null)
   const [detail, setDetail] = useState<DetailState | null>(null)
-  const open = useCallback((row: UsageLogRow) => setDetail({ row }), [])
-  const openSource = useCallback((row: UsageLogRow) => {
-    setDetail({ row, tab: row.logMode === 'debug' ? 'raw' : 'summary' })
-  }, [])
+  const [detailOpened, setDetailOpened] = useState(false)
+  if (detail && !detailOpened) setDetailOpened(true)
 
-  useBlocker({
-    enableBeforeUnload: scopeDirty || ruleDirty || modelDirty || routingDirty,
+  const guards = useQuery(refusalGuardsQueryOptions())
+  const activeBans = countActiveBans(guards.data)
+  const dynamicRulesCount =
+    guards.data?.dynamic_rules_count ?? guards.data?.dynamic_rules?.length ?? 0
+  const bansBadge = activeBans + dynamicRulesCount
+
+  const open = useCallback((row: UsageLogRow) => setDetail({ row }), [])
+
+  const leaveBlocker = useBlocker({
+    enableBeforeUnload: policyDirty,
+    withResolver: true,
     shouldBlockFn: ({ next }) => {
       const target =
         next.routeId === '/_authenticated/risk' ? riskSearch(next.search) : null
-      const leavesPage = !target || target.view !== view
-      const leavesRule = leavesPage || (target?.rule ?? 'distill') !== rule
-      const discardsDraft =
-        (leavesPage && (scopeDirty || modelDirty || routingDirty)) ||
-        (leavesRule && ruleDirty)
-      if (
-        discardsDraft &&
-        !window.confirm('有未保存的修改。离开会丢弃这些修改，确认离开？')
-      )
-        return true
-      if (leavesPage) {
-        setScopeDirty(false)
-        setModelDirty(false)
-        setRoutingDirty(false)
-      }
-      if (leavesRule) setRuleDirty(false)
+      const leavesPolicy =
+        view === 'policy' && (!target || target.view !== 'policy')
+      if (leavesPolicy && policyDirty) return true
+      if (leavesPolicy) setPolicyDirty(false)
       return false
     },
   })
 
-  const go = (next: RiskView, nextRule?: PreflightRule, source?: string) => {
-    setFocusRule(source ?? null)
-    void navigate({ search: { view: next, rule: nextRule }, resetScroll: true })
+  const go = (next: RiskView, nextSection?: PolicySection) => {
+    void navigate({
+      search: nextSection
+        ? { view: next, section: nextSection }
+        : { view: next },
+      resetScroll: true,
+    })
   }
 
   return (
     <PageHeader
       title={VIEW_TITLES.risk}
-      description='先执行前置规则，再由 Jev 审核；在状态页查看拦截、放行和上游响应。'
+      description='严格按 Tier 1 Refuse Guide → Tier 2 前置硬规则 → Tier 3 JEV 语义审核执行，支持 400 自动回填与行内处置闭环。'
     >
+      <PipelineStrip
+        activeView={view}
+        onNavigate={(nextView, nextSection) => go(nextView, nextSection)}
+      />
       <Tabs
         value={view}
         activationMode='manual'
@@ -113,152 +131,199 @@ export function RiskAuditPage() {
         }}
       >
         <TabsList
-          aria-label='风险审计页面'
-          className='grid h-auto min-h-12 w-full grid-cols-3 border p-1 sm:min-h-14'
+          aria-label='风险审计视图'
+          className='grid h-auto min-h-12 w-full grid-cols-1 border bg-muted/50 p-1 sm:min-h-13 sm:grid-cols-3'
         >
           {PAGES.map(({ id, label, icon: Icon, hint }) => (
             <TabsTrigger
               key={id}
               value={id}
-              className='h-full min-w-0 cursor-pointer py-2 motion-reduce:transition-none'
+              className='h-full min-w-0 cursor-pointer gap-2 rounded-lg border border-transparent py-2 transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none data-[state=active]:border-select-border data-[state=active]:bg-select-surface data-[state=active]:text-foreground data-[state=active]:shadow-none motion-reduce:transition-none'
             >
-              <Icon aria-hidden='true' />
-              <span>{label}</span>
-              <span className='hidden truncate text-xs font-normal text-muted-foreground md:inline'>
+              <Icon aria-hidden='true' className='size-4 shrink-0' />
+              <span className='font-medium'>{label}</span>
+              {id === 'bans' && bansBadge > 0 ? (
+                <span className='rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] font-medium text-muted-foreground tabular-nums'>
+                  {bansBadge}
+                </span>
+              ) : null}
+              <span className='hidden truncate text-xs font-normal text-muted-foreground lg:inline'>
                 {hint}
               </span>
             </TabsTrigger>
           ))}
         </TabsList>
 
-        <TabsContent value='preflight' className='min-w-0 space-y-4'>
-          <AccountScopeSettings onDirtyChange={setScopeDirty} />
-          <PreflightSettings
-            rule={rule}
-            onRule={(next) => go('preflight', next)}
+        <TabsContent value='logs' className='min-w-0 space-y-4'>
+          <RiskLogsView onOpen={open} onNavigateBans={() => go('bans')} />
+        </TabsContent>
+
+        <TabsContent value='bans' className='min-w-0 space-y-4'>
+          <RiskBansView onOpen={open} />
+        </TabsContent>
+
+        <TabsContent value='policy' className='min-w-0 space-y-4'>
+          <RiskPolicyView
+            focusSection={section}
             focusRule={focusRule}
-            onDirtyChange={setRuleDirty}
-          />
-        </TabsContent>
-        <TabsContent value='jev' className='min-w-0 space-y-4'>
-          <JevSettings
-            onModelDirty={setModelDirty}
-            onRoutingDirty={setRoutingDirty}
-          />
-        </TabsContent>
-        <TabsContent value='status' className='min-w-0 space-y-4'>
-          <RiskStatus
-            onOpen={open}
-            onOpenSource={openSource}
-            onLocateRule={(source) => go('preflight', 'hard-regex', source)}
+            onDirtyChange={setPolicyDirty}
           />
         </TabsContent>
       </Tabs>
-      <LogDetailDialog state={detail} onClose={() => setDetail(null)} />
+      {detailOpened ? (
+        <Suspense
+          fallback={
+            <Dialog
+              open={detail !== null}
+              onOpenChange={(isOpen) => {
+                if (!isOpen) setDetail(null)
+              }}
+            >
+              <DialogContent aria-busy='true' className='sm:max-w-4xl'>
+                <DialogTitle className='sr-only'>请求详情</DialogTitle>
+                <Skeleton className='h-64 w-full' />
+              </DialogContent>
+            </Dialog>
+          }
+        >
+          <LazyLogDetailDialog state={detail} onClose={() => setDetail(null)} />
+        </Suspense>
+      ) : null}
+      <ConfirmDialog
+        open={leaveBlocker.status === 'blocked'}
+        onOpenChange={(open) => {
+          if (!open && leaveBlocker.status === 'blocked') {
+            leaveBlocker.reset()
+          }
+        }}
+        title={leaveBlocker.status === 'blocked' ? '放弃未保存的修改？' : ''}
+        desc={
+          leaveBlocker.status === 'blocked'
+            ? '有未保存的修改。离开会丢弃这些修改，确认离开？'
+            : ''
+        }
+        confirmText='确认离开'
+        cancelBtnText='继续编辑'
+        destructive
+        handleConfirm={() => {
+          if (leaveBlocker.status !== 'blocked') return
+          const target =
+            leaveBlocker.next.routeId === '/_authenticated/risk'
+              ? riskSearch(leaveBlocker.next.search)
+              : null
+          const leavesPolicy =
+            view === 'policy' && (!target || target.view !== 'policy')
+          if (leavesPolicy) setPolicyDirty(false)
+          leaveBlocker.proceed()
+        }}
+      />
     </PageHeader>
   )
 }
 
-function PreflightSettings({
-  rule,
-  onRule,
-  focusRule,
-  onDirtyChange,
+function PipelineStrip({
+  activeView,
+  onNavigate,
 }: {
-  rule: PreflightRule
-  onRule: (rule: PreflightRule) => void
-  focusRule: string | null
-  onDirtyChange: (dirty: boolean) => void
+  activeView: RiskView
+  onNavigate: (view: RiskView, section?: PolicySection) => void
 }) {
-  const distill = useQuery(distillQueryOptions())
-  const regex = useQuery(jevInterceptQueryOptions())
   const refusal = useQuery(refusalGuardsQueryOptions())
-  const tones = {
-    distill: ruleTone(distill.data?.enabled, distill.isError),
-    'hard-regex': ruleTone(regex.data?.hard_regex_enabled, regex.isError),
-    refusal: ruleTone(refusal.data?.enabled, refusal.isError),
-  }
+  const jev = useQuery(jevInterceptQueryOptions())
+
+  const jevEnabled = jev.data?.enabled
+  const jevTone =
+    jevEnabled && !jev.data?.base_url.trim() && !jev.isError
+      ? STATE_TONE.unset
+      : ruleTone(jevEnabled, jev.isError)
+
+  const banCount = countActiveBans(refusal.data)
+  const dynamicRulesCount =
+    refusal.data?.dynamic_rules_count ??
+    refusal.data?.dynamic_rules?.length ??
+    0
+
+  const stages = [
+    {
+      id: 'tier1',
+      label: 'Tier 1 · 拒答封禁',
+      tone: ruleTone(refusal.data?.enabled, refusal.isError),
+      meta: banCount > 0 ? `${banCount} 生效封禁` : null,
+      active: activeView === 'bans',
+      onClick: () => onNavigate('bans'),
+    },
+    {
+      id: 'backfill',
+      label: '400 自动回填',
+      tone: ruleTone(
+        refusal.data
+          ? refusal.data.risk_audit?.auto_backfill_enabled !== false
+          : undefined,
+        refusal.isError
+      ),
+      meta: dynamicRulesCount > 0 ? `${dynamicRulesCount} 动态规则` : null,
+      active: activeView === 'bans',
+      onClick: () => onNavigate('bans'),
+    },
+    {
+      id: 'tier2',
+      label: 'Tier 2 · 前置硬规则',
+      tone: ruleTone(
+        refusal.data
+          ? refusal.data.risk_audit?.hard_rules_enabled !== false
+          : undefined,
+        refusal.isError
+      ),
+      meta: '6 类硬规则',
+      active: activeView === 'policy',
+      onClick: () => onNavigate('policy', 'tier2'),
+    },
+    {
+      id: 'tier3',
+      label: 'Tier 3 · JEV 语义',
+      tone: jevTone,
+      meta: jev.data?.model || null,
+      active: activeView === 'policy',
+      onClick: () => onNavigate('policy', 'tier3'),
+    },
+  ] as const
 
   return (
-    <Tabs
-      value={rule}
-      activationMode='manual'
-      className='gap-4'
-      onValueChange={(next) => {
-        const entry = PREFLIGHT_RULES.find((item) => item.id === next)
-        if (entry && entry.id !== rule) onRule(entry.id)
-      }}
+    <nav
+      aria-label='拦截链路实时状态'
+      className='mb-4 flex flex-wrap items-center gap-1.5 rounded-xl border bg-card px-3 py-2'
     >
-      <TabsList
-        aria-label='前置规则'
-        className='grid h-auto w-full grid-cols-3 gap-2 bg-transparent p-0'
-      >
-        {PREFLIGHT_RULES.map((entry) => (
-          <TabsTrigger
-            key={entry.id}
-            value={entry.id}
+      <span className='mr-1 text-xs font-medium text-[var(--text-tertiary)]'>
+        执行链路
+      </span>
+      {stages.map((stage, index) => (
+        <div key={stage.id} className='flex items-center gap-1.5'>
+          {index > 0 ? (
+            <ChevronRight
+              aria-hidden='true'
+              className='size-3.5 shrink-0 text-muted-foreground/60'
+            />
+          ) : null}
+          <button
+            type='button'
+            onClick={stage.onClick}
             className={cn(
-              'h-full min-w-0 cursor-pointer flex-col gap-1.5 border-border bg-card px-1 py-2.5 motion-reduce:transition-none sm:flex-row sm:gap-3',
-              'data-[state=active]:border-primary/60 data-[state=active]:bg-muted dark:data-[state=active]:border-primary/60'
+              'inline-flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1 text-xs transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+              stage.active
+                ? 'border-select-border/50 bg-select-surface/50 text-foreground'
+                : 'border-transparent bg-muted/40 text-foreground hover:border-border hover:bg-muted/70'
             )}
           >
-            <span>{entry.name}</span>
-            <StatusMark tone={tones[entry.id]} />
-          </TabsTrigger>
-        ))}
-      </TabsList>
-      {PREFLIGHT_RULES.map((entry) => (
-        <TabsContent key={entry.id} value={entry.id} className='min-w-0'>
-          <Panel title={entry.name} hint={entry.does}>
-            {entry.id === 'distill' && (
-              <DistillSettings onDirtyChange={onDirtyChange} />
-            )}
-            {entry.id === 'hard-regex' && (
-              <HardRegexSettings
-                focusRule={focusRule}
-                onDirtyChange={onDirtyChange}
-              />
-            )}
-            {entry.id === 'refusal' && (
-              <RefusalSettings
-                section='preflight'
-                onDirtyChange={onDirtyChange}
-              />
-            )}
-          </Panel>
-        </TabsContent>
+            <span className='font-medium'>{stage.label}</span>
+            <StatusMark tone={stage.tone} />
+            {stage.meta ? (
+              <span className='hidden font-mono text-[11px] text-muted-foreground tabular-nums sm:inline'>
+                {stage.meta}
+              </span>
+            ) : null}
+          </button>
+        </div>
       ))}
-    </Tabs>
-  )
-}
-
-function JevSettings({
-  onModelDirty,
-  onRoutingDirty,
-}: {
-  onModelDirty: (dirty: boolean) => void
-  onRoutingDirty: (dirty: boolean) => void
-}) {
-  const jev = useQuery(jevInterceptQueryOptions())
-  const enabled = jev.data?.enabled
-  const tone =
-    enabled && !jev.data?.base_url.trim() && !jev.isError
-      ? STATE_TONE.unset
-      : ruleTone(enabled, jev.isError)
-
-  return (
-    <>
-      <JevUsagePanel />
-      <Panel
-        title='决策模型'
-        hint='只审核用户会话和可读取的内联文件文本，不发送系统提示词和工具。'
-        action={<StatusMark tone={tone} />}
-      >
-        <ModelSettings onDirtyChange={onModelDirty} />
-      </Panel>
-      <Panel title='降级放行' hint='按安全分差选择模型、账号池或 API 渠道。'>
-        <RefusalSettings section='jev' onDirtyChange={onRoutingDirty} />
-      </Panel>
-    </>
+    </nav>
   )
 }

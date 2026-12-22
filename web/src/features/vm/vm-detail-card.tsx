@@ -14,15 +14,21 @@ import {
   UserRoundPlus,
 } from 'lucide-react'
 import {
+  type CredEndpoint,
+  credEndpointLabel,
+  credEndpointOf,
   credentialRegistrationOf,
   credTypeLabel,
   credTypeOf,
 } from '@/lib/cred-type'
 import { fmtExpiresAt, fmtNum, fmtUsd } from '@/lib/format'
+import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
 import { cn } from '@/lib/utils'
 import {
-  formatSlotEmail,
+  isAutoSlotName,
   isCodexVm,
+  slotCodeOf,
+  slotCustomName,
   slotNameLabel,
   slotRawEmail,
 } from '@/lib/vm-kind'
@@ -35,8 +41,10 @@ import {
   seatTitle,
   vmRunning,
   vmRequestingCount,
+  vmSessionOccupancy,
 } from '@/lib/vm-status'
 import { fmtHitPct, vmTodayStats, vmWeekOutcome } from '@/lib/vm-usage'
+import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -45,19 +53,21 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import {
-  CredLaneChip,
-  PlatformChip,
-  SlotIdentity,
-} from '@/components/platform-chip'
+import { PlatformChip, SlotIdentity } from '@/components/platform-chip'
 import { StatusMark } from '@/components/status-mark'
 import { meQueryOptions } from '@/features/auth/queries'
 import { ProxyChip } from '@/features/proxies/proxy-chip'
 import { usersQueryOptions } from '@/features/users/queries'
 import { ActiveVmBadge } from '@/features/vm/active-vm-badge'
+import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
 import { restrictionTitle } from '@/features/vm/clear-restriction'
-import { Field } from '@/features/vm/detail-section-primitives'
+import { CredentialLifecycleStrip } from '@/features/vm/credential-lifecycle-panel'
+import {
+  Field,
+  VmLifetimeMetric,
+} from '@/features/vm/detail-section-primitives'
 import { NodeChip } from '@/features/vm/node-chip'
+import { OpenAiDegradationBadge } from '@/features/vm/openai-degradation-badge'
 import { OpenaiPlanBadge } from '@/features/vm/openai-plan-badge'
 import { RuntimeChip } from '@/features/vm/runtime-chip'
 import {
@@ -95,9 +105,11 @@ function Section({
 
 function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
   const actions = useVmActions()
+  const now = useNow(60_000)
   const me = useQuery(meQueryOptions())
   const admin = me.data?.role === 'admin'
   const perms = useVmPerms()
+  const subExpiry = resolveSubscriptionExpiry(vm, now)
   const users = useQuery({
     ...usersQueryOptions(),
     enabled: admin,
@@ -112,12 +124,14 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
   const restricted = restrictionTitle(vm)
   const requesting = vmRequestingCount(vm)
   const queued = Number(vm.queue_depth) || 0
+  const occ = vmSessionOccupancy(vm)
   return (
     <>
       <div className='flex flex-wrap items-center gap-1.5'>
         <PlatformChip vm={vm} />
         <ActiveVmBadge vm={vm} />
         <StatusMark tone={accountStatus(vm)} variant='pill' />
+        {codex ? <OpenAiDegradationBadge vm={vm} /> : null}
         {tier.key !== 'none' ? <StatusMark tone={tier} variant='pill' /> : null}
         {poolStatus(vm).key !== accountStatus(vm).key ? (
           <StatusMark tone={poolStatus(vm)} variant='pill' />
@@ -126,15 +140,16 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
           {vmRunning(vm) ? '运行' : '停止'}
           {requesting > 0 ? ` · 请求中 ${requesting}` : ''}
         </span>
-        {vm.seats_max != null ? (
+        {occ ? (
           <span
             className={cn(
               'text-xs text-muted-foreground tabular-nums',
-              queued > 0 && 'text-[color:var(--status-warn)]'
+              (queued > 0 || occ.isFull) && 'text-[color:var(--status-warn)]'
             )}
             title={seatTitle(vm)}
           >
-            席位 {Number(vm.seats_used) || 0}/{vm.seats_max}
+            {occ.kind === 'gemini' ? '在途' : occ.label} {occ.used ?? '—'}/
+            {occ.max ?? '不限'}
             {queued > 0 ? ` · 排队 ${queued}` : ''}
           </span>
         ) : null}
@@ -144,6 +159,15 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
         </div>
       </div>
       <p className='text-xs text-muted-foreground'>{restrictionCopy(vm)}</p>
+      {vm.auto_stop?.state === 'pending' ||
+      vm.auto_stop?.state === 'completed' ? (
+        <AutoStopBadge
+          vmId={vm.id}
+          isGemini={Boolean(vm.gemini)}
+          autoStop={vm.auto_stop}
+          canCancel={Boolean(perms.power || perms.admin)}
+        />
+      ) : null}
 
       <section className='min-w-0 rounded-lg border px-3 py-2.5'>
         <VmUsagePanel vm={vm} accounts={accounts} />
@@ -187,6 +211,11 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
             7 天窗口 · 成功 / 失败
           </div>
         </Section>
+        <VmLifetimeMetric
+          vm={vm}
+          accounts={accounts}
+          className='rounded-lg border px-3 py-2.5 sm:col-span-2'
+        />
       </div>
 
       <div className='grid gap-2 sm:grid-cols-2'>
@@ -209,8 +238,9 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
               )}
             </Field>
             <Field label='邮箱' compact>
-              <span className='text-xs' title={slotRawEmail(vm)}>
-                {slotRawEmail(vm) ? formatSlotEmail(slotRawEmail(vm)) : '-'}
+              {/* 详情面管理员审阅用：完整展示，不做脱敏 */}
+              <span className='text-xs break-all'>
+                {slotRawEmail(vm) || '-'}
               </span>
             </Field>
             <Field label='过期' compact>
@@ -219,18 +249,78 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
                 {fmtExpiresAt(vm.expires_at)}
               </span>
             </Field>
+            <Field label='订阅到期' compact>
+              <span className='flex flex-wrap items-center gap-1.5 text-xs'>
+                <span
+                  className={cn(
+                    subExpiry?.tone === 'bad' &&
+                      'text-[color:var(--status-bad)]',
+                    subExpiry?.tone === 'warn' &&
+                      'text-[color:var(--status-warn)]',
+                    subExpiry?.tone === 'caution' &&
+                      'text-[color:var(--status-caution)]',
+                    !subExpiry && 'text-muted-foreground'
+                  )}
+                  title={subExpiry?.title}
+                >
+                  {subExpiry ? subExpiry.detailText : '—'}
+                </span>
+                {subExpiry ? (
+                  <span className='rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground'>
+                    {subExpiry.source === 'manual' ? '手工' : '凭证'}
+                  </span>
+                ) : null}
+                {admin && actions.openSubscriptionExpiry ? (
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='ghost'
+                    className='h-6 px-1.5 text-[11px] text-primary'
+                    onClick={() => actions.openSubscriptionExpiry?.(vm)}
+                  >
+                    {subExpiry ? '修改' : '设置'}
+                  </Button>
+                ) : null}
+              </span>
+            </Field>
             <Field label='令牌' compact>
               <span className='text-xs'>
                 Access {vm.has_token ? '已写入' : '-'} · Refresh{' '}
                 {vm.has_refresh ? '已绑定' : '-'}
               </span>
             </Field>
+            {codex ? (
+              <Field label='模型降级' compact>
+                <span className='flex flex-wrap items-center gap-1.5 text-xs'>
+                  <OpenAiDegradationBadge vm={vm} compact />
+                  {vm.openai_degradation?.last_probe_detail ? (
+                    <span className='font-mono text-[11px] text-muted-foreground'>
+                      {vm.openai_degradation.last_probe_detail}
+                    </span>
+                  ) : null}
+                </span>
+              </Field>
+            ) : null}
           </div>
+          <CredentialLifecycleStrip
+            lifecycle={vm.credential_lifecycle}
+            className='mt-2'
+          />
         </Section>
-        <Section title='槽位'>
+        <Section title='实例'>
           <div className='divide-y'>
+            {slotCodeOf(vm) ? (
+              <Field label='编号' compact>
+                <span className='font-mono text-xs'>{slotCodeOf(vm)}</span>
+              </Field>
+            ) : null}
             <Field label='名称' compact>
-              <span className='text-xs'>{slotNameLabel(vm)}</span>
+              <span className='text-xs'>
+                {slotCustomName(vm) ||
+                  (slotRawEmail(vm) && isAutoSlotName(vm.name)
+                    ? '—'
+                    : slotNameLabel(vm))}
+              </span>
             </Field>
             <Field label='ID' compact>
               <span className='font-mono text-xs'>{vm.id}</span>
@@ -260,7 +350,7 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
             variant='outline'
             onClick={() => actions.openTest(vm)}
           >
-            <Play /> 测试链接
+            <Play /> 连通性测试
           </Button>
         ) : null}
         <Button
@@ -292,8 +382,9 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
         ) : null}
         <Button
           size='sm'
-          variant='outline'
+          variant='destructive-outline'
           disabled={!restricted || actions.recoveringId === vm.id}
+          loading={actions.recoveringId === vm.id}
           title={restricted ?? '当前没有冷却或熔断'}
           onClick={() => actions.recover(vm)}
         >
@@ -329,7 +420,45 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
   )
 }
 
-/** 点击槽位弹出的详情卡：身份、状态、用量窗口、账号信息与常用操作。 */
+/** Console = Anthropic 陶土橙实心；OAuth = 蓝；API = 白。色值见 theme.css 的 --lane-*。 */
+const LANE_CLASS: Record<CredEndpoint, string> = {
+  console:
+    'border-[color:var(--lane-console-bg)] bg-[color:var(--lane-console-bg)] text-[color:var(--lane-console-fg)]',
+  oauth:
+    'border-[color:var(--tier-pro-border)] bg-[color:var(--tier-pro-badge-bg)] text-[color:var(--tier-pro-fg)]',
+  api: 'border-[color:var(--lane-api-border)] bg-[color:var(--lane-api-bg)] text-[color:var(--lane-api-fg)]',
+  none: 'border-border/70 text-muted-foreground',
+}
+
+/**
+ * 集群卡片 / 列表 / 用量队列：Console / OAuth / API 三类。
+ * 传 `vm` 按实际认证方案归类；只有 `endpoint` 时（用量行没有槽位）直接用它。
+ */
+function CredLaneChip({
+  vm,
+  endpoint,
+  className,
+}: {
+  vm?: Vm
+  endpoint?: CredEndpoint
+  className?: string
+}) {
+  const lane = endpoint ?? credEndpointOf(vm)
+  if (lane === 'none') return null
+  return (
+    <span
+      className={cn(
+        'inline-flex shrink-0 items-center rounded-[5px] border px-1.5 py-0.5 text-[10px] leading-none font-semibold tracking-[0.03em]',
+        LANE_CLASS[lane],
+        className
+      )}
+    >
+      {credEndpointLabel(lane)}
+    </span>
+  )
+}
+
+/** 点击实例弹出的详情卡：身份、状态、用量窗口、账号信息与常用操作。 */
 export function VmDetailCard({
   vm,
   accounts,
@@ -354,11 +483,11 @@ export function VmDetailCard({
       >
         <DialogHeader>
           <DialogTitle className='flex min-w-0 items-center gap-1.5 text-base'>
-            {vm ? <SlotIdentity vm={vm} compact /> : '槽位详情'}
+            {vm ? <SlotIdentity vm={vm} compact showSlotCode /> : '实例详情'}
             {vm ? <RuntimeChip vm={vm} /> : null}
             {vm ? <NodeChip nodeId={vm.node_id} /> : null}
           </DialogTitle>
-          <DialogDescription className='sr-only'>槽位详情</DialogDescription>
+          <DialogDescription className='sr-only'>实例详情</DialogDescription>
         </DialogHeader>
         <div className='-me-3 min-h-0 flex-1 overflow-y-auto pe-3'>
           <div className='space-y-2.5 pb-1'>

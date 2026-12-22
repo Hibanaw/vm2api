@@ -1,26 +1,18 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useState, type MouseEventHandler } from 'react'
 import { Link } from '@tanstack/react-router'
+import type { PoolStrategy } from '@/types/panel-routing'
 import {
   ArrowRightLeft,
   Armchair,
   Hourglass,
   Layers,
   Link2,
-  ShieldAlert,
-  Zap,
+  ShieldCheck,
   type LucideIcon,
 } from 'lucide-react'
 import { fmtDuration } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { SEAT_CAP_MAX, SeatCells } from '@/components/scheduler-viz'
@@ -30,16 +22,29 @@ import {
   FAILOVER_DEFAULTS,
   POOL_DEFAULTS,
   effectiveSeatCap,
+  normalizeModeBBuilderProfile,
+  normalizeModeBMaxBuilders,
+  normalizePoolStrategy,
+  type ModeBBuilderProfile,
 } from './routing-draft'
 import {
   ChipGroup,
+  DraftIntInput,
   FamilyLimitSelect,
   SliderSetting,
   StepperSetting,
+  handleRovingKeyDown,
 } from './scheduler-controls'
+import { SettingsDialog } from './settings-dialog'
+import { useSettingsDialog } from './use-settings-dialog'
 
 type Obj = Record<string, unknown>
-type PoolDialog = 'strategy' | 'seats' | 'queue' | 'retry' | 'circuit'
+type PoolDialog = 'strategy' | 'seats' | 'queue' | 'retry' | 'foreign'
+const foreignSessionModes: [string, string][] = [
+  ['off', '关闭'],
+  ['observe', '观察模式'],
+  ['enforce', '强制执行'],
+]
 
 type PoolPaneProps = {
   pool: Obj
@@ -53,42 +58,62 @@ type PoolPaneProps = {
   pendingCards?: Partial<Record<'strategy' | 'seats' | 'queue', boolean>>
 }
 
+const MODE_B_BUILDER_PROFILE_OPTIONS: readonly {
+  value: ModeBBuilderProfile
+  label: string
+}[] = [
+  { value: 'auto', label: '自动（按服务器 CPU 与内存压力动态调整）' },
+  { value: 'eco', label: '节能单路（固定 1 路，最低内存占用）' },
+  { value: 'balanced', label: '均衡多路（最高 3 路，承压时自动回退单路）' },
+  { value: 'performance', label: '高性能多路（积极并发，临界时自动回退）' },
+]
+
 function numOf(source: Obj, key: string, fallback: number): number {
   const n = Number(source[key] ?? fallback)
   return Number.isFinite(n) ? n : fallback
 }
 
-type SeatStrategy = 'balanced' | 'fill' | 'weekly_pace'
-
-function seatStrategy(value: unknown): SeatStrategy {
-  return value === 'fill' || value === 'weekly_pace' ? value : 'balanced'
+const STRATEGY_LABEL: Record<PoolStrategy, string> = {
+  balanced: '平衡',
+  fill: '填充',
+  cache_first: '缓存优先',
+  weekly_pace: '周额度进度',
 }
 
 const STRATEGIES: {
-  id: SeatStrategy
+  id: PoolStrategy
   title: string
   desc: string
-  demo?: number[]
-  next?: number
+  demo: number[]
+  next: number
 }[] = [
   {
     id: 'balanced',
     title: '平衡',
-    desc: '新设备先去占用比例最低的 VM，负载摊平，单台额度消耗慢。',
+    desc: '同优先级内按权重加权平滑分摊请求，各账号额度消耗更均匀。',
     demo: [2, 1, 3],
     next: 1,
   },
   {
     id: 'fill',
     title: '填充',
-    desc: '新设备先去占用比例最高、还没满的 VM，集中用满少数几台，其它保持空闲。',
+    desc: '同优先级内优先按权重填满在线账号，再启用下一账号，减少空闲账号唤醒。',
     demo: [4, 3, 1],
     next: 1,
   },
   {
     id: 'weekly_pace',
     title: '周额度进度',
-    desc: '新对话优先选「7 天剩余额度比例 ÷ 本周期剩余时间比例」最高的可用账号。已有对话保持原账号。',
+    desc: 'Claude 新对话优先分配给本周剩余额度除以剩余时间比例最高的可用账号。',
+    demo: [2, 1, 3],
+    next: 1,
+  },
+  {
+    id: 'cache_first',
+    title: '缓存优先',
+    desc: '同优先级内优先复用已有会话或本地缓存命中的账号，未命中再按权重分配。',
+    demo: [3, 2, 1],
+    next: 0,
   },
 ]
 
@@ -96,16 +121,16 @@ function StrategyCards({
   value,
   onChange,
 }: {
-  value: SeatStrategy
-  onChange: (next: SeatStrategy) => void
+  value: PoolStrategy
+  onChange: (next: PoolStrategy) => void
 }) {
   return (
     <div
       role='radiogroup'
-      aria-label='开席策略'
-      className='grid gap-3 sm:grid-cols-2'
+      aria-label='分配策略'
+      className='grid gap-3 sm:grid-cols-3'
     >
-      {STRATEGIES.map((strategy) => {
+      {STRATEGIES.map((strategy, index) => {
         const selected = strategy.id === value
         return (
           <button
@@ -113,7 +138,13 @@ function StrategyCards({
             type='button'
             role='radio'
             aria-checked={selected}
+            tabIndex={selected ? 0 : -1}
             onClick={() => onChange(strategy.id)}
+            onKeyDown={(event) =>
+              handleRovingKeyDown(event, STRATEGIES, index, (next) =>
+                onChange(next.id)
+              )
+            }
             className={cn(
               'flex cursor-pointer flex-col gap-3 rounded-lg border p-3 text-left transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50',
               selected
@@ -138,83 +169,30 @@ function StrategyCards({
             <p className='text-xs leading-5 text-muted-foreground'>
               {strategy.desc}
             </p>
-            {strategy.demo ? (
-              <div className='grid grid-cols-3 gap-2 rounded-md bg-muted/40 p-2'>
-                {strategy.demo.map((used, index) => (
-                  <div key={index} className='space-y-1'>
-                    <div
-                      className={cn(
-                        'text-[10px] text-muted-foreground',
-                        index === strategy.next && 'font-medium text-foreground'
-                      )}
-                    >
-                      VM {String.fromCharCode(65 + index)}
-                      {index === strategy.next ? ' ← 下一席' : ''}
-                    </div>
-                    <SeatCells
-                      used={used}
-                      max={4}
-                      next={index === strategy.next}
-                      size='sm'
-                    />
+            <div className='grid grid-cols-3 gap-2 rounded-md bg-muted/40 p-2'>
+              {strategy.demo.map((used, index) => (
+                <div key={index} className='space-y-1'>
+                  <div
+                    className={cn(
+                      'text-[10px] text-muted-foreground',
+                      index === strategy.next && 'font-medium text-foreground'
+                    )}
+                  >
+                    VM {String.fromCharCode(65 + index)}
+                    {index === strategy.next ? ' ← 优先分配' : ''}
                   </div>
-                ))}
-              </div>
-            ) : null}
+                  <SeatCells
+                    used={used}
+                    max={4}
+                    next={index === strategy.next}
+                    size='sm'
+                  />
+                </div>
+              ))}
+            </div>
           </button>
         )
       })}
-    </div>
-  )
-}
-
-/** 第 k 个席位要求的余量阶梯：(已开 + 1) × 预留，超过 100% 的席位永远开不出。 */
-function BudgetStairs({
-  reservePct,
-  cap,
-}: {
-  reservePct: number
-  cap: number
-}) {
-  const reachable =
-    reservePct > 0 ? Math.min(cap, Math.floor(100 / reservePct)) : cap
-  return (
-    <div className='space-y-1.5 rounded-md border bg-muted/30 p-2.5'>
-      <div className='flex h-14 items-end gap-[3px]' aria-hidden>
-        {Array.from({ length: cap }, (_, index) => {
-          const need = (index + 1) * reservePct
-          return (
-            <div
-              key={index}
-              title={`第 ${index + 1} 席需余量 ≥ ${need.toFixed(1)}%`}
-              className={cn(
-                'flex-1 rounded-t-[2px]',
-                need > 100
-                  ? 'bg-[color:var(--status-bad-solid)]/70'
-                  : 'bg-primary/60'
-              )}
-              style={{ height: `${Math.max(4, Math.min(100, need))}%` }}
-            />
-          )
-        })}
-      </div>
-      <p className='text-[11px] leading-4 text-muted-foreground'>
-        {reservePct > 0 ? (
-          <>
-            开第 1 席需 5h/7d 余量 ≥ {reservePct.toFixed(1)}%，开满 {cap} 席需 ≥{' '}
-            {(cap * reservePct).toFixed(1)}%
-            {reachable < cap ? (
-              <span className='text-[color:var(--status-bad)]'>
-                {' '}
-                · 第 {reachable + 1} 席起永远开不出
-              </span>
-            ) : null}
-            。余量未知（还没读到 /usage）时放行。
-          </>
-        ) : (
-          '0% = 不看余量，只要席位没满就开。'
-        )}
-      </p>
     </div>
   )
 }
@@ -246,31 +224,18 @@ function Segment({
   )
 }
 
-/** 一次请求最长能排多久：有家设备先守原 VM，再进全局；整体被总重试时限截断。 */
+/** 一次请求最长能排多久：家 VM 忙时立即溢出到全局排队；整体被总重试时限截断。 */
 function QueueTimeline({
-  sticky,
   fallback,
   deadline,
 }: {
-  sticky: number
   fallback: number
   deadline: number
 }) {
-  const total = Math.max(sticky + fallback, deadline, 1)
+  const total = Math.max(fallback, deadline, 1)
   const lanes: { title: string; segments: [string, number, string][] }[] = [
     {
-      title: '回头设备（已有家 VM）',
-      segments: [
-        ['守原 VM', sticky, 'bg-primary/80 text-primary-foreground'],
-        [
-          '全局排队',
-          fallback,
-          'bg-[color:var(--status-caution-solid)] text-white',
-        ],
-      ],
-    },
-    {
-      title: '新设备',
+      title: '排队请求',
       segments: [
         [
           '全局排队',
@@ -308,63 +273,9 @@ function QueueTimeline({
       ))}
       <p className='text-[11px] leading-4 text-muted-foreground'>
         红线 = 总重试时限 {fmtDuration(deadline)}
-        ，任何等待都不会越过它；超时返回 529 <code>
-          pool_queue_timeout
-        </code>{' '}
-        并带 retry-after。
+        ，排队与重试等待均不会超过此时限；超时将返回 529（
+        <code>pool_queue_timeout</code>）并附带 Retry-After。
       </p>
-    </div>
-  )
-}
-
-function CircuitFlow({
-  threshold,
-  openMs,
-}: {
-  threshold: number
-  openMs: number
-}) {
-  const step = (icon: ReactNode, title: string, sub: string) => (
-    <div className='flex min-w-0 flex-1 flex-col items-center gap-1 text-center'>
-      <div className='flex h-6 items-center'>{icon}</div>
-      <div className='text-[11px] font-medium'>{title}</div>
-      <div className='text-[10px] leading-3 text-muted-foreground'>{sub}</div>
-    </div>
-  )
-  const arrow = (
-    <span aria-hidden className='mt-2 text-muted-foreground'>
-      →
-    </span>
-  )
-  return (
-    <div className='flex items-start gap-1 rounded-md border bg-muted/30 p-2.5'>
-      {step(
-        <span className='flex flex-wrap justify-center gap-0.5'>
-          {Array.from({ length: Math.min(threshold, 10) }, (_, index) => (
-            <span
-              key={index}
-              className='size-2 rounded-full bg-[color:var(--status-bad-solid)]'
-            />
-          ))}
-          {threshold > 10 ? (
-            <span className='text-[10px]'>+{threshold - 10}</span>
-          ) : null}
-        </span>,
-        `连续 ${threshold} 次 400/403/5xx`,
-        '529 / 401 不计'
-      )}
-      {arrow}
-      {step(
-        <ShieldAlert className='size-5 text-[color:var(--status-bad)]' />,
-        `熔断 ${fmtDuration(openMs)}`,
-        '这台 VM 退出可选集'
-      )}
-      {arrow}
-      {step(
-        <Zap className='size-5 text-[color:var(--status-caution)]' />,
-        '放行 1 个探测',
-        '成功即恢复，失败再熔断'
-      )}
     </div>
   )
 }
@@ -376,7 +287,6 @@ function SummaryButton({
   desc,
   pending,
   onClick,
-  buttonRef,
   disabled,
 }: {
   icon: LucideIcon
@@ -384,13 +294,11 @@ function SummaryButton({
   value: string
   desc: string
   pending: boolean
-  onClick: () => void
-  buttonRef: (node: HTMLButtonElement | null) => void
+  onClick: MouseEventHandler<HTMLButtonElement>
   disabled: boolean
 }) {
   return (
     <Button
-      ref={buttonRef}
       type='button'
       variant='outline'
       disabled={disabled}
@@ -429,8 +337,7 @@ export function PoolPane({
   pending = false,
   pendingCards,
 }: PoolPaneProps) {
-  const strategy = seatStrategy(pool.strategy)
-  const strategyTitle = STRATEGIES.find((item) => item.id === strategy)?.title
+  const strategy = normalizePoolStrategy(pool.strategy)
   const resetPriority = pool.reset_priority !== false
   const physicalSlots = Math.min(
     SEAT_CAP_MAX,
@@ -438,19 +345,6 @@ export function PoolPane({
   )
   const seatCap = effectiveSeatCap(pool, inference)
   const queueMax = numOf(pool, 'queue_max', POOL_DEFAULTS.queue_max)
-  const reservePct =
-    Math.round(
-      numOf(
-        pool,
-        'seat_budget_reserve_pct',
-        POOL_DEFAULTS.seat_budget_reserve_pct
-      ) * 1000
-    ) / 10
-  const sticky = numOf(
-    pool,
-    'sticky_wait_timeout_ms',
-    POOL_DEFAULTS.sticky_wait_timeout_ms
-  )
   const fallbackWait = numOf(
     pool,
     'fallback_wait_timeout_ms',
@@ -461,35 +355,48 @@ export function PoolPane({
     'total_retry_deadline_ms',
     FAILOVER_DEFAULTS.total_retry_deadline_ms
   )
-  const [open, setOpen] = useState<PoolDialog | null>(null)
   const [drafts, setDrafts] = useState<{
     pool: Obj
     failover: Obj
     inference: Obj
   }>({ pool: {}, failover: {}, inference: {} })
-  const triggerRefs = useRef<
-    Partial<Record<PoolDialog, HTMLButtonElement | null>>
-  >({})
-  const previousOpen = useRef<PoolDialog | null>(null)
 
-  useEffect(() => {
-    if (previousOpen.current && !open) {
-      triggerRefs.current[previousOpen.current]?.focus()
+  const { dialog, openDialog, dialogProps } = useSettingsDialog<PoolDialog>(
+    saving,
+    () => {
+      const accountCap = Math.min(
+        16,
+        Math.max(
+          1,
+          numOf(
+            failover,
+            'max_accounts_per_request',
+            FAILOVER_DEFAULTS.max_accounts_per_request
+          ) || FAILOVER_DEFAULTS.max_accounts_per_request
+        )
+      )
+      const maxSwitchesAllowed = Math.max(0, accountCap - 1)
+      const rawSwitches = Math.max(
+        0,
+        Math.floor(
+          numOf(
+            failover,
+            'max_account_switches',
+            FAILOVER_DEFAULTS.max_account_switches
+          )
+        )
+      )
+      setDrafts({
+        pool: { ...pool },
+        failover: {
+          ...failover,
+          max_accounts_per_request: accountCap,
+          max_account_switches: Math.min(rawSwitches, maxSwitchesAllowed),
+        },
+        inference: { ...inference },
+      })
     }
-    previousOpen.current = open
-  }, [open])
-
-  const begin = (kind: PoolDialog) => {
-    setDrafts({
-      pool: { ...pool },
-      failover: { ...failover },
-      inference: { ...inference },
-    })
-    setOpen(kind)
-  }
-  const close = () => {
-    if (!saving) setOpen(null)
-  }
+  )
   const updateDraft = (key: 'pool' | 'failover' | 'inference', patch: Obj) => {
     setDrafts((current) => ({
       ...current,
@@ -497,68 +404,89 @@ export function PoolPane({
     }))
   }
   const apply = () => {
-    if (!open || saving) return
+    if (!dialog || saving) return
     const poolDraft = drafts.pool
     const failoverDraft = drafts.failover
     const inferenceDraft = drafts.inference
-    if (open === 'strategy') {
+    if (dialog === 'foreign') {
+      onPoolChange({
+        reject_foreign_session: poolDraft.reject_foreign_session ?? 'off',
+        foreign_session_retention_days:
+          poolDraft.foreign_session_retention_days ?? 0,
+      })
+    } else if (dialog === 'strategy') {
+      const rawIdleWin = poolDraft.unbound_idle_first_window_seconds
       onPoolChange({
         strategy: poolDraft.strategy,
         reset_priority: poolDraft.reset_priority !== false,
+        unbound_idle_first_window_seconds:
+          rawIdleWin === undefined || rawIdleWin === null || rawIdleWin === ''
+            ? null
+            : Math.min(86400, Math.max(0, Math.round(Number(rawIdleWin) || 0))),
       })
-    } else if (open === 'seats') {
+    } else if (dialog === 'seats') {
       onInferenceChange({
         session_slots: inferenceDraft.session_slots,
         prewarm_enabled: inferenceDraft.prewarm_enabled === true,
+        mode_b_builder_profile: normalizeModeBBuilderProfile(
+          inferenceDraft.mode_b_builder_profile
+        ),
+        mode_b_max_builders: normalizeModeBMaxBuilders(
+          inferenceDraft.mode_b_max_builders
+        ),
       })
       onPoolChange({
         max_primary_sessions: poolDraft.max_primary_sessions ?? null,
         max_subagents_per_session: poolDraft.max_subagents_per_session ?? null,
-        seat_budget_reserve_pct: poolDraft.seat_budget_reserve_pct,
       })
-    } else if (open === 'queue') {
+    } else if (dialog === 'queue') {
       onPoolChange({
         queue_max: poolDraft.queue_max,
-        sticky_wait_timeout_ms: poolDraft.sticky_wait_timeout_ms,
         fallback_wait_timeout_ms: poolDraft.fallback_wait_timeout_ms,
       })
-    } else if (open === 'retry') {
+    } else {
       onFailoverChange({
         max_same_account_retries: failoverDraft.max_same_account_retries,
         same_account_retry_delay_ms: failoverDraft.same_account_retry_delay_ms,
         max_account_switches: failoverDraft.max_account_switches,
+        max_accounts_per_request: failoverDraft.max_accounts_per_request,
         max_total_attempts: failoverDraft.max_total_attempts,
         total_retry_deadline_ms: failoverDraft.total_retry_deadline_ms,
         oauth_401_cooldown_ms: failoverDraft.oauth_401_cooldown_ms,
         same_account_retry_max_hop_ms:
           failoverDraft.same_account_retry_max_hop_ms,
-        signature_repair: failoverDraft.signature_repair,
         delivery_mode: failoverDraft.delivery_mode,
         stream_idle_timeout_ms: failoverDraft.stream_idle_timeout_ms,
         eager_tool_streaming: failoverDraft.eager_tool_streaming !== false,
       })
-    } else {
-      onPoolChange({
-        circuit_failure_threshold: poolDraft.circuit_failure_threshold,
-        circuit_open_ms: poolDraft.circuit_open_ms,
-      })
     }
-    setOpen(null)
   }
 
   const poolDraft = drafts.pool
   const failoverDraft = drafts.failover
   const inferenceDraft = drafts.inference
+  const draftAccountCap = Math.min(
+    16,
+    Math.max(
+      1,
+      numOf(
+        failoverDraft,
+        'max_accounts_per_request',
+        FAILOVER_DEFAULTS.max_accounts_per_request
+      )
+    )
+  )
+  const draftMaxSwitchesCap = Math.max(0, draftAccountCap - 1)
   const dialogTitle =
-    open === 'strategy'
-      ? '开席策略'
-      : open === 'seats'
-        ? '席位容量'
-        : open === 'queue'
+    dialog === 'strategy'
+      ? '分配策略'
+      : dialog === 'seats'
+        ? '会话占位容量'
+        : dialog === 'queue'
           ? '排队等待'
-          : open === 'retry'
-            ? '重试与切号'
-            : '故障保护'
+          : dialog === 'foreign'
+            ? '拒绝外来会话'
+            : '重试与切号'
 
   return (
     <div className='space-y-4'>
@@ -567,38 +495,37 @@ export function PoolPane({
         <SummaryButton
           icon={Layers}
           title='分配策略'
-          value={`${strategyTitle}${resetPriority && strategy !== 'weekly_pace' ? ' · 临近重置优先' : ''}`}
-          desc='Claude 新 session 开席的优先顺序'
+          value={`${STRATEGY_LABEL[strategy]}${
+            strategy === 'cache_first'
+              ? ` · 空闲窗口 ${numOf(
+                  pool,
+                  'unbound_idle_first_window_seconds',
+                  POOL_DEFAULTS.unbound_idle_first_window_seconds
+                )}s`
+              : ''
+          }${resetPriority ? ' · 临近重置优先' : ''}`}
+          desc='全局账号池默认选号策略（Claude / OpenAI / Gemini 未单独覆盖时一并沿用）'
           pending={pendingCards ? !!pendingCards.strategy : pending}
           disabled={saving}
-          buttonRef={(node) => {
-            triggerRefs.current.strategy = node
-          }}
-          onClick={() => begin('strategy')}
+          onClick={openDialog('strategy')}
         />
         <SummaryButton
           icon={Armchair}
-          title='席位容量'
-          value={`${seatCap} 席 / VM`}
-          desc={`对话结束即释放 · 预算预留 ${reservePct}%`}
+          title='会话占位容量'
+          value={`${seatCap} 个 / 实例`}
+          desc='按活跃会话占用，请求结束后即释放'
           pending={pendingCards ? !!pendingCards.seats : pending}
           disabled={saving}
-          buttonRef={(node) => {
-            triggerRefs.current.seats = node
-          }}
-          onClick={() => begin('seats')}
+          onClick={openDialog('seats')}
         />
         <SummaryButton
           icon={Hourglass}
           title='排队等待'
-          value={`${queueMax} 个 · ${fmtDuration(Math.max(sticky, fallbackWait))}`}
-          desc={`粘性 ${fmtDuration(sticky)} · 全局 ${fmtDuration(fallbackWait)}`}
+          value={`${queueMax} 个 · ${fmtDuration(fallbackWait)}`}
+          desc={`全局 ${fmtDuration(fallbackWait)}`}
           pending={pendingCards ? !!pendingCards.queue : pending}
           disabled={saving}
-          buttonRef={(node) => {
-            triggerRefs.current.queue = node
-          }}
-          onClick={() => begin('queue')}
+          onClick={openDialog('queue')}
         />
       </div>
       <div className='flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg border px-3 py-2 text-xs'>
@@ -606,24 +533,22 @@ export function PoolPane({
         <button
           type='button'
           disabled={saving}
-          ref={(node) => {
-            triggerRefs.current.retry = node
-          }}
           className='inline-flex min-h-11 items-center gap-1 text-primary hover:underline disabled:cursor-not-allowed disabled:opacity-50'
-          onClick={() => begin('retry')}
+          onClick={openDialog('foreign')}
         >
-          <ArrowRightLeft className='size-3.5' aria-hidden /> 重试与切号
+          <ShieldCheck className='size-3.5' aria-hidden />
+          拒绝外来会话 ·{' '}
+          {foreignSessionModes.find(
+            ([key]) => key === pool.reject_foreign_session
+          )?.[1] ?? '关闭'}
         </button>
         <button
           type='button'
           disabled={saving}
-          ref={(node) => {
-            triggerRefs.current.circuit = node
-          }}
           className='inline-flex min-h-11 items-center gap-1 text-primary hover:underline disabled:cursor-not-allowed disabled:opacity-50'
-          onClick={() => begin('circuit')}
+          onClick={openDialog('retry')}
         >
-          <ShieldAlert className='size-3.5' aria-hidden /> 故障保护
+          <ArrowRightLeft className='size-3.5' aria-hidden /> 重试与切号
         </button>
         <Link
           className='inline-flex min-h-11 items-center gap-1 text-primary hover:underline'
@@ -639,524 +564,536 @@ export function PoolPane({
           <Link2 className='size-3.5' aria-hidden /> 粘性设置
         </Link>
       </div>
-      <Dialog
-        open={open !== null}
-        onOpenChange={(next) => {
-          if (!next && !saving) close()
-        }}
-      >
-        <DialogContent
-          showCloseButton={!saving}
-          className='flex max-h-[90dvh] flex-col overflow-hidden sm:max-w-2xl'
-        >
-          <DialogHeader>
-            <DialogTitle>{dialogTitle}</DialogTitle>
-            <DialogDescription>
-              应用到草稿后，点击页面底部保存才会写入运行配置。
-            </DialogDescription>
-          </DialogHeader>
-          <fieldset
-            disabled={saving}
-            className='min-h-0 flex-1 space-y-4 overflow-y-auto pr-1'
-          >
-            {open === 'strategy' ? (
-              <>
-                <StrategyCards
-                  value={seatStrategy(poolDraft.strategy)}
-                  onChange={(next) => updateDraft('pool', { strategy: next })}
+      <SettingsDialog {...dialogProps} title={dialogTitle} onApply={apply}>
+        {dialog === 'strategy' ? (
+          <>
+            <StrategyCards
+              value={normalizePoolStrategy(poolDraft.strategy)}
+              onChange={(next) => updateDraft('pool', { strategy: next })}
+            />
+            <div className='flex items-center justify-between gap-4 rounded-md border px-3 py-2.5'>
+              <div>
+                <Label htmlFor='pool-reset-priority'>临近重置优先</Label>
+                <p className='text-xs leading-5 text-muted-foreground'>
+                  开启：离周额度刷新越近的账号级别越高，先被用掉。关闭：所有自动级别的账号同一级，按上面的策略平均分配。手动级别不受影响。
+                </p>
+              </div>
+              <Switch
+                id='pool-reset-priority'
+                checked={poolDraft.reset_priority !== false}
+                onCheckedChange={(value) =>
+                  updateDraft('pool', { reset_priority: value })
+                }
+              />
+            </div>
+            <div className='space-y-2 rounded-md border px-3 py-2.5'>
+              <div className='flex flex-wrap items-center justify-between gap-3'>
+                <div className='min-w-44 flex-1'>
+                  <Label htmlFor='pool-idle-first-window'>
+                    无绑定会话空闲优先窗口（秒）
+                  </Label>
+                  <p className='text-xs leading-5 text-muted-foreground'>
+                    请求成功后保留主会话占位，最长为会话粘性时长。默认 300
+                    秒，设为 0
+                    立即释放。缓存优先策略也使用此窗口，各分组池可独立覆盖。
+                  </p>
+                </div>
+                <DraftIntInput
+                  id='pool-idle-first-window'
+                  step={60}
+                  min={0}
+                  max={86400}
+                  fallback={POOL_DEFAULTS.unbound_idle_first_window_seconds}
+                  className='h-9 w-32 font-mono tabular-nums'
+                  value={numOf(
+                    poolDraft,
+                    'unbound_idle_first_window_seconds',
+                    POOL_DEFAULTS.unbound_idle_first_window_seconds
+                  )}
+                  onCommit={(unbound_idle_first_window_seconds) =>
+                    updateDraft('pool', {
+                      unbound_idle_first_window_seconds,
+                    })
+                  }
                 />
-                <div className='flex items-center justify-between gap-4 rounded-md border px-3 py-2.5'>
-                  <div>
-                    <Label htmlFor='pool-reset-priority'>临近重置优先</Label>
-                    <p className='text-xs leading-5 text-muted-foreground'>
-                      开启后按距重置的天数提高自动级别。周额度进度模式优先比分数，同分时再按级别分配。
-                    </p>
-                  </div>
-                  <Switch
-                    id='pool-reset-priority'
-                    checked={poolDraft.reset_priority !== false}
-                    onCheckedChange={(value) =>
-                      updateDraft('pool', { reset_priority: value })
-                    }
-                  />
-                </div>
-              </>
-            ) : null}
-            {open === 'seats' ? (
-              <>
-                <div className='space-y-2'>
-                  <Label>每台 VM 席位上限</Label>
-                  <ChipGroup
-                    label='每台 VM 席位上限'
-                    value={Math.min(
-                      SEAT_CAP_MAX,
-                      Math.max(
-                        1,
-                        numOf(inferenceDraft, 'session_slots', SEAT_CAP_MAX)
-                      )
-                    )}
-                    options={withCurrent(
-                      SEAT_CAP_STEPS.map((value): [number, string] => [
-                        value,
-                        String(value),
-                      ]),
-                      physicalSlots
-                    )}
-                    onChange={(value) =>
-                      updateDraft('inference', { session_slots: value })
-                    }
-                  />
-                  <SeatCells
-                    used={0}
-                    max={Math.min(
-                      SEAT_CAP_MAX,
-                      Math.max(
-                        1,
-                        numOf(inferenceDraft, 'session_slots', SEAT_CAP_MAX)
-                      )
-                    )}
-                  />
-                </div>
-                <div className='flex items-center justify-between gap-4 rounded-md border px-3 py-2.5'>
-                  <Label>主会话上限</Label>
-                  <FamilyLimitSelect
-                    label='主会话上限'
-                    min={1}
-                    emptyText='跟随 VM 物理席位上限'
-                    value={
-                      typeof poolDraft.max_primary_sessions === 'number'
-                        ? poolDraft.max_primary_sessions
-                        : null
-                    }
-                    onChange={(value) =>
-                      updateDraft('pool', { max_primary_sessions: value })
-                    }
-                  />
-                </div>
-                <div className='flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2.5'>
-                  <Label>每会话子代理上限</Label>
-                  <FamilyLimitSelect
-                    label='每会话子代理上限'
-                    min={0}
-                    emptyText='关闭(子代理各占一个席位)'
-                    value={
-                      typeof poolDraft.max_subagents_per_session === 'number'
-                        ? poolDraft.max_subagents_per_session
-                        : null
-                    }
-                    onChange={(value) =>
-                      updateDraft('pool', { max_subagents_per_session: value })
-                    }
-                  />
-                </div>
-                <div className='flex items-center justify-between gap-4 rounded-md border px-3 py-2.5'>
-                  <div>
-                    <Label htmlFor='crag-prewarm'>CRAG 原生会话预热</Label>
-                    <p className='text-xs leading-5 text-muted-foreground'>
-                      开启后预热可运行槽位的一半，向下取整。VM
-                      内存不足时自动减少；关闭只停用预热，不关闭正常会话。保存后内核空闲时生效。
-                    </p>
-                  </div>
-                  <Switch
-                    id='crag-prewarm'
-                    checked={inferenceDraft.prewarm_enabled === true}
-                    onCheckedChange={(value) =>
-                      updateDraft('inference', { prewarm_enabled: value })
-                    }
-                  />
-                </div>
-                <SliderSetting
-                  id='pool-seat-reserve'
-                  label='每席位预算预留'
-                  value={
+              </div>
+            </div>
+          </>
+        ) : null}
+        {dialog === 'seats' ? (
+          <>
+            <div className='space-y-2'>
+              <Label>每台实例会话占位上限</Label>
+              <ChipGroup
+                label='每台实例会话占位上限'
+                value={Math.min(
+                  SEAT_CAP_MAX,
+                  Math.max(
+                    1,
+                    numOf(inferenceDraft, 'session_slots', SEAT_CAP_MAX)
+                  )
+                )}
+                options={withCurrent(
+                  SEAT_CAP_STEPS.map((value): [number, string] => [
+                    value,
+                    String(value),
+                  ]),
+                  physicalSlots
+                )}
+                onChange={(value) =>
+                  updateDraft('inference', { session_slots: value })
+                }
+              />
+              <SeatCells
+                used={0}
+                max={Math.min(
+                  SEAT_CAP_MAX,
+                  Math.max(
+                    1,
+                    numOf(inferenceDraft, 'session_slots', SEAT_CAP_MAX)
+                  )
+                )}
+              />
+            </div>
+            <div className='flex items-center justify-between gap-4 rounded-md border px-3 py-2.5'>
+              <Label htmlFor='pool-max-primary-sessions'>主会话上限</Label>
+              <FamilyLimitSelect
+                id='pool-max-primary-sessions'
+                label='主会话上限'
+                min={1}
+                emptyText='跟随实例物理会话占位上限'
+                value={
+                  typeof poolDraft.max_primary_sessions === 'number'
+                    ? poolDraft.max_primary_sessions
+                    : null
+                }
+                onChange={(value) =>
+                  updateDraft('pool', { max_primary_sessions: value })
+                }
+              />
+            </div>
+            <div className='flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2.5'>
+              <Label htmlFor='pool-max-subagents'>每会话子代理上限</Label>
+              <FamilyLimitSelect
+                id='pool-max-subagents'
+                label='每会话子代理上限'
+                min={0}
+                emptyText='不限（共享主会话占位）'
+                value={
+                  typeof poolDraft.max_subagents_per_session === 'number'
+                    ? poolDraft.max_subagents_per_session
+                    : null
+                }
+                onChange={(value) =>
+                  updateDraft('pool', { max_subagents_per_session: value })
+                }
+              />
+            </div>
+            <div className='flex items-center justify-between gap-4 rounded-md border px-3 py-2.5'>
+              <div>
+                <Label htmlFor='crag-prewarm'>CRAG 原生会话预热</Label>
+                <p className='text-xs leading-5 text-muted-foreground'>
+                  开启后提前预热可用实例的一半（向下取整），内存紧张时自动缩减；关闭仅停止新预热，不影响正常会话。保存后在实例空闲时生效。
+                </p>
+              </div>
+              <Switch
+                id='crag-prewarm'
+                checked={inferenceDraft.prewarm_enabled === true}
+                onCheckedChange={(value) =>
+                  updateDraft('inference', { prewarm_enabled: value })
+                }
+              />
+            </div>
+            <div className='flex flex-wrap items-center justify-between gap-3 rounded-md border px-3 py-2.5'>
+              <div className='min-w-44 flex-1'>
+                <Label htmlFor='crag-mode-b-builder-profile'>
+                  CRAG Mode B Builder 并发策略
+                </Label>
+                <p className='text-xs leading-5 text-muted-foreground'>
+                  默认按服务器 CPU 与内存压力动态调节 Mode B Builder
+                  并发数，资源吃紧时自动回退单路；保存后同步到各 Claude
+                  实例并在空闲时生效。
+                </p>
+              </div>
+              <select
+                id='crag-mode-b-builder-profile'
+                aria-label='CRAG Mode B Builder 并发策略'
+                className='max-w-full rounded-md border bg-background px-2 py-1.5 text-sm'
+                value={normalizeModeBBuilderProfile(
+                  inferenceDraft.mode_b_builder_profile
+                )}
+                onChange={(event) =>
+                  updateDraft('inference', {
+                    mode_b_builder_profile: normalizeModeBBuilderProfile(
+                      event.target.value
+                    ),
+                  })
+                }
+              >
+                {MODE_B_BUILDER_PROFILE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className='flex flex-wrap items-center justify-between gap-3 rounded-md border px-3 py-2.5'>
+              <div className='min-w-44 flex-1'>
+                <Label htmlFor='crag-mode-b-max-builders'>
+                  CRAG Mode B 最大 Builder 并发上限
+                </Label>
+                <p className='text-xs leading-5 text-muted-foreground'>
+                  可选 1–20
+                  硬上限；留空则由上方策略结合服务器核数与负载自动决定。
+                </p>
+              </div>
+              <FamilyLimitSelect
+                id='crag-mode-b-max-builders'
+                label='CRAG Mode B 最大 Builder 并发上限'
+                min={1}
+                emptyText='跟随策略自动调整'
+                value={normalizeModeBMaxBuilders(
+                  inferenceDraft.mode_b_max_builders
+                )}
+                onChange={(value) =>
+                  updateDraft('inference', {
+                    mode_b_max_builders: normalizeModeBMaxBuilders(value),
+                  })
+                }
+              />
+            </div>
+          </>
+        ) : null}
+        {dialog === 'queue' ? (
+          <>
+            <SliderSetting
+              id='pool-queue-max'
+              label='允许排队数量'
+              desc='全池总排队请求上限；达到上限后新请求直接返回 529 过载保护。'
+              value={numOf(poolDraft, 'queue_max', POOL_DEFAULTS.queue_max)}
+              min={1}
+              max={999}
+              format={(value) => `${value} 个`}
+              fallback={POOL_DEFAULTS.queue_max}
+              presets={[10, 20, 50, 100, 200, 500]}
+              onChange={(value) => updateDraft('pool', { queue_max: value })}
+            />
+            <SliderSetting
+              id='pool-fallback-wait'
+              label='全局等待'
+              desc='所有兼容账号均无空闲会话占位时，新请求在全局队列中的最长等待时长；超时返回 529 并附带 Retry-After。'
+              value={numOf(
+                poolDraft,
+                'fallback_wait_timeout_ms',
+                POOL_DEFAULTS.fallback_wait_timeout_ms
+              )}
+              min={1000}
+              max={300000}
+              step={1000}
+              format={fmtDuration}
+              fallback={POOL_DEFAULTS.fallback_wait_timeout_ms}
+              presets={[10000, 30000, 60000, 120000, 300000]}
+              onChange={(value) =>
+                updateDraft('pool', {
+                  fallback_wait_timeout_ms: value,
+                })
+              }
+            />
+            <QueueTimeline
+              fallback={numOf(
+                poolDraft,
+                'fallback_wait_timeout_ms',
+                POOL_DEFAULTS.fallback_wait_timeout_ms
+              )}
+              deadline={deadline}
+            />
+          </>
+        ) : null}
+        {dialog === 'foreign' ? (
+          <>
+            <div className='space-y-3'>
+              <p className='text-sm'>
+                Claude
+                订阅账号收到带历史回复或工具结果的请求时，检查当前用户在本平台的会话记录。分组池可独立覆盖此设置。
+              </p>
+              <ChipGroup
+                label='外来会话处理方式'
+                value={String(poolDraft.reject_foreign_session ?? 'off')}
+                options={foreignSessionModes}
+                onChange={(value) =>
+                  updateDraft('pool', { reject_foreign_session: value })
+                }
+              />
+              <p className='text-xs leading-5 text-muted-foreground'>
+                建议先观察。观察模式会放行并在请求日志中标记未验证的历史。强制执行时会拒绝这些请求，提示用户新建会话。开启前已有的对话也可能被拒绝。
+              </p>
+            </div>
+            <div className='space-y-3 rounded-lg border p-3'>
+              <p className='text-sm font-medium'>可信会话记录保留期限</p>
+              <ChipGroup
+                label='可信会话记录保留期限'
+                value={Number(poolDraft.foreign_session_retention_days ?? 0)}
+                options={[
+                  [7, '7 天'],
+                  [30, '30 天'],
+                  [90, '90 天'],
+                  [180, '180 天'],
+                  [0, '永久'],
+                ]}
+                onChange={(value) =>
+                  updateDraft('pool', { foreign_session_retention_days: value })
+                }
+              />
+              <p className='text-xs leading-5 text-muted-foreground'>
+                所有分组共用。按最后一次成功请求计算，过期后续聊需要重新验证。仅保存会话标识摘要和时间。缺少会话
+                ID 时根据首轮内容等信息推断，可能误判。
+              </p>
+            </div>
+          </>
+        ) : null}
+        {dialog === 'retry' ? (
+          <>
+            <StepperSetting
+              id='failover-accounts'
+              label='单请求账号总数'
+              desc='包含首号，最多 16 个（Web 权威总上限，统一约束 Claude VM / API / Codex / Gemini 池）；达到上限直接返回最后一次错误，不再尝试新账号。'
+              value={draftAccountCap}
+              min={1}
+              max={16}
+              unit='个'
+              fallback={FAILOVER_DEFAULTS.max_accounts_per_request}
+              onChange={(value) => {
+                const nextCap = Math.min(16, Math.max(1, value))
+                const nextSwitchCap = Math.max(0, nextCap - 1)
+                const currentSwitches = Math.max(
+                  0,
+                  Math.floor(
                     numOf(
-                      poolDraft,
-                      'seat_budget_reserve_pct',
-                      POOL_DEFAULTS.seat_budget_reserve_pct
-                    ) * 100
-                  }
-                  min={0}
-                  max={50}
-                  step={0.5}
-                  format={(value) => `${value}%`}
-                  fallback={POOL_DEFAULTS.seat_budget_reserve_pct * 100}
-                  presets={[0, 1, 2, 5, 10]}
-                  onChange={(value) =>
-                    updateDraft('pool', {
-                      seat_budget_reserve_pct: Math.round(value * 10) / 1000,
-                    })
-                  }
-                />
-                <BudgetStairs
-                  reservePct={
-                    numOf(
-                      poolDraft,
-                      'seat_budget_reserve_pct',
-                      POOL_DEFAULTS.seat_budget_reserve_pct
-                    ) * 100
-                  }
-                  cap={effectiveSeatCap(poolDraft, inferenceDraft)}
-                />
-              </>
-            ) : null}
-            {open === 'queue' ? (
-              <>
-                <SliderSetting
-                  id='pool-queue-max'
-                  label='允许排队数量'
-                  value={numOf(poolDraft, 'queue_max', POOL_DEFAULTS.queue_max)}
-                  min={1}
-                  max={999}
-                  format={(value) => `${value} 个`}
-                  fallback={POOL_DEFAULTS.queue_max}
-                  presets={[10, 20, 50, 100, 200, 500]}
-                  onChange={(value) =>
-                    updateDraft('pool', { queue_max: value })
-                  }
-                />
-                <SliderSetting
-                  id='pool-sticky-wait'
-                  label='粘性等待'
-                  value={numOf(
-                    poolDraft,
-                    'sticky_wait_timeout_ms',
-                    POOL_DEFAULTS.sticky_wait_timeout_ms
-                  )}
-                  min={1000}
-                  max={120000}
-                  step={1000}
-                  format={fmtDuration}
-                  fallback={POOL_DEFAULTS.sticky_wait_timeout_ms}
-                  presets={[15000, 30000, 45000, 60000, 120000]}
-                  onChange={(value) =>
-                    updateDraft('pool', {
-                      sticky_wait_timeout_ms: value,
-                    })
-                  }
-                />
-                <SliderSetting
-                  id='pool-fallback-wait'
-                  label='全局等待'
-                  value={numOf(
-                    poolDraft,
-                    'fallback_wait_timeout_ms',
-                    POOL_DEFAULTS.fallback_wait_timeout_ms
-                  )}
-                  min={1000}
-                  max={120000}
-                  step={1000}
-                  format={fmtDuration}
-                  fallback={POOL_DEFAULTS.fallback_wait_timeout_ms}
-                  presets={[10000, 30000, 60000, 120000]}
-                  onChange={(value) =>
-                    updateDraft('pool', {
-                      fallback_wait_timeout_ms: value,
-                    })
-                  }
-                />
-                <QueueTimeline
-                  sticky={numOf(
-                    poolDraft,
-                    'sticky_wait_timeout_ms',
-                    POOL_DEFAULTS.sticky_wait_timeout_ms
-                  )}
-                  fallback={numOf(
-                    poolDraft,
-                    'fallback_wait_timeout_ms',
-                    POOL_DEFAULTS.fallback_wait_timeout_ms
-                  )}
-                  deadline={deadline}
-                />
-              </>
-            ) : null}
-            {open === 'retry' ? (
-              <>
-                <SliderSetting
-                  id='failover-total-deadline'
-                  label='总重试时限'
-                  value={numOf(
-                    failoverDraft,
-                    'total_retry_deadline_ms',
-                    FAILOVER_DEFAULTS.total_retry_deadline_ms
-                  )}
-                  min={10000}
-                  max={600000}
-                  step={5000}
-                  format={fmtDuration}
-                  fallback={FAILOVER_DEFAULTS.total_retry_deadline_ms}
-                  presets={[60000, 120000, 300000, 600000]}
-                  onChange={(value) =>
-                    updateDraft('failover', {
-                      total_retry_deadline_ms: value,
-                    })
-                  }
-                />
-                <SliderSetting
-                  id='failover-stream-idle'
-                  label='流空闲超时'
-                  desc='上游流连续无事件超过此时长即断开；大文件 Write 会被上游整段缓冲，过短会误断。未在面板设置时可用控制面环境变量 KIN_STREAM_IDLE_TIMEOUT（毫秒）。保存后各槽 kernel 会在没有请求时自动重启以应用新值。'
-                  value={numOf(
-                    failoverDraft,
-                    'stream_idle_timeout_ms',
-                    FAILOVER_DEFAULTS.stream_idle_timeout_ms
-                  )}
-                  min={30000}
-                  max={3600000}
-                  step={30000}
-                  format={fmtDuration}
-                  fallback={FAILOVER_DEFAULTS.stream_idle_timeout_ms}
-                  presets={[180000, 300000, 600000, 900000, 1800000]}
-                  onChange={(value) =>
-                    updateDraft('failover', {
-                      stream_idle_timeout_ms: value,
-                    })
-                  }
-                />
-                <div className='flex items-center justify-between gap-4 rounded-md border px-3 py-2.5'>
-                  <div>
-                    <Label htmlFor='failover-eager-tool-streaming'>
-                      工具参数流式下发
-                    </Label>
-                    <p className='text-xs leading-5 text-muted-foreground'>
-                      默认开启。给所有自定义工具加 eager_input_streaming（官方
-                      Claude Code
-                      直连官方地址并开启细粒度工具流式时的形态），大文件 Write
-                      内容边生成边下发，避免经中转时长静默触发空闲超时。显式关闭后恢复整段缓冲；客户端自带的布尔值优先。
-                    </p>
-                  </div>
-                  <Switch
-                    id='failover-eager-tool-streaming'
-                    checked={failoverDraft.eager_tool_streaming !== false}
-                    onCheckedChange={(value) =>
-                      updateDraft('failover', { eager_tool_streaming: value })
-                    }
-                  />
-                </div>
-                <SliderSetting
-                  id='failover-oauth-cooldown'
-                  label='OAuth 401 冷却'
-                  value={numOf(
-                    failoverDraft,
-                    'oauth_401_cooldown_ms',
-                    FAILOVER_DEFAULTS.oauth_401_cooldown_ms
-                  )}
-                  min={5000}
-                  max={600000}
-                  step={5000}
-                  format={fmtDuration}
-                  fallback={FAILOVER_DEFAULTS.oauth_401_cooldown_ms}
-                  presets={[30000, 60000, 120000, 300000, 600000]}
-                  onChange={(value) =>
-                    updateDraft('failover', {
-                      oauth_401_cooldown_ms: value,
-                    })
-                  }
-                />
-                <StepperSetting
-                  id='failover-same-retries'
-                  label='同 VM 重试'
-                  value={numOf(
-                    failoverDraft,
-                    'max_same_account_retries',
-                    FAILOVER_DEFAULTS.max_same_account_retries
-                  )}
-                  min={0}
-                  max={5}
-                  unit='次'
-                  fallback={FAILOVER_DEFAULTS.max_same_account_retries}
-                  onChange={(value) =>
-                    updateDraft('failover', {
-                      max_same_account_retries: value,
-                    })
-                  }
-                />
-                <SliderSetting
-                  id='failover-same-delay'
-                  label='同 VM 重试间隔'
-                  value={numOf(
-                    failoverDraft,
-                    'same_account_retry_delay_ms',
-                    FAILOVER_DEFAULTS.same_account_retry_delay_ms
-                  )}
-                  min={0}
-                  max={5000}
-                  step={100}
-                  format={(ms) => (ms ? fmtDuration(ms) : '立即')}
-                  fallback={FAILOVER_DEFAULTS.same_account_retry_delay_ms}
-                  presets={[0, 250, 500, 1000, 2000]}
-                  onChange={(value) =>
-                    updateDraft('failover', {
-                      same_account_retry_delay_ms: value,
-                    })
-                  }
-                />
-                <SliderSetting
-                  id='failover-same-hop'
-                  label='同 VM 重试的上一轮耗时上限'
-                  desc='仅限制按耗时判定的重试；设为 0 时不进行这类重试。'
-                  value={numOf(
-                    failoverDraft,
-                    'same_account_retry_max_hop_ms',
-                    FAILOVER_DEFAULTS.same_account_retry_max_hop_ms
-                  )}
-                  min={0}
-                  max={30000}
-                  step={500}
-                  format={(ms) => (ms ? fmtDuration(ms) : '0 ms')}
-                  fallback={FAILOVER_DEFAULTS.same_account_retry_max_hop_ms}
-                  presets={[0, 5000, 10000, 20000, 30000]}
-                  onChange={(value) =>
-                    updateDraft('failover', {
-                      same_account_retry_max_hop_ms: value,
-                    })
-                  }
-                />
-                <StepperSetting
-                  id='failover-switches'
-                  label='切号上限'
-                  value={numOf(
+                      failoverDraft,
+                      'max_account_switches',
+                      FAILOVER_DEFAULTS.max_account_switches
+                    )
+                  )
+                )
+                updateDraft('failover', {
+                  max_accounts_per_request: nextCap,
+                  max_account_switches: Math.min(
+                    currentSwitches,
+                    nextSwitchCap
+                  ),
+                })
+              }}
+            />
+            <StepperSetting
+              id='failover-switches'
+              label='切号上限'
+              desc='最多切号次数（不含首号，受上方「单请求账号总数 − 1」封顶）；上游 400 与拒答拦截直接返回，不切号。'
+              value={Math.min(
+                Math.max(
+                  0,
+                  numOf(
                     failoverDraft,
                     'max_account_switches',
-                    FAILOVER_DEFAULTS.max_account_switches
-                  )}
-                  min={0}
-                  max={50}
-                  unit='次'
-                  fallback={FAILOVER_DEFAULTS.max_account_switches}
-                  onChange={(value) =>
-                    updateDraft('failover', {
-                      max_account_switches: value,
-                    })
-                  }
-                />
-                <StepperSetting
-                  id='failover-total'
-                  label='总尝试'
-                  value={numOf(
-                    failoverDraft,
-                    'max_total_attempts',
-                    FAILOVER_DEFAULTS.max_total_attempts
-                  )}
-                  min={1}
-                  max={50}
-                  unit='次'
-                  fallback={FAILOVER_DEFAULTS.max_total_attempts}
-                  onChange={(value) =>
-                    updateDraft('failover', {
-                      max_total_attempts: value,
-                    })
-                  }
-                />
-                <ChipGroup
-                  label='流式交付'
-                  value={
-                    failoverDraft.delivery_mode === 'verified'
-                      ? 'verified'
-                      : 'realtime'
-                  }
-                  options={
-                    [
-                      ['realtime', 'realtime · 实时'],
-                      ['verified', 'verified · 校验后'],
-                    ] as ['realtime' | 'verified', string][]
-                  }
-                  onChange={(value) =>
-                    updateDraft('failover', { delivery_mode: value })
-                  }
-                />
-                <div className='flex items-center justify-between gap-4 rounded-md border px-3 py-2.5'>
-                  <div>
-                    <Label htmlFor='failover-signature-repair'>
-                      启用签名修复
-                    </Label>
-                    <p className='text-xs leading-5 text-muted-foreground'>
-                      仅对可修复的签名错误执行一次修复跳转。
-                    </p>
-                  </div>
-                  <Switch
-                    id='failover-signature-repair'
-                    checked={failoverDraft.signature_repair === true}
-                    onCheckedChange={(value) =>
-                      updateDraft('failover', { signature_repair: value })
-                    }
-                  />
-                </div>
-              </>
-            ) : null}
-            {open === 'circuit' ? (
-              <>
-                <StepperSetting
-                  id='pool-circuit-threshold'
-                  label='熔断失败次数'
-                  value={numOf(
-                    poolDraft,
-                    'circuit_failure_threshold',
-                    POOL_DEFAULTS.circuit_failure_threshold
-                  )}
-                  min={1}
-                  max={20}
-                  unit='次'
-                  fallback={POOL_DEFAULTS.circuit_failure_threshold}
-                  onChange={(value) =>
-                    updateDraft('pool', {
-                      circuit_failure_threshold: value,
-                    })
-                  }
-                />
-                <SliderSetting
-                  id='pool-circuit-open'
-                  label='熔断打开时长'
-                  value={numOf(
-                    poolDraft,
-                    'circuit_open_ms',
-                    POOL_DEFAULTS.circuit_open_ms
-                  )}
-                  min={1000}
-                  max={600000}
-                  step={1000}
-                  format={fmtDuration}
-                  fallback={POOL_DEFAULTS.circuit_open_ms}
-                  presets={[10000, 30000, 60000, 120000, 300000]}
-                  onChange={(value) =>
-                    updateDraft('pool', { circuit_open_ms: value })
-                  }
-                />
-                <CircuitFlow
-                  threshold={numOf(
-                    poolDraft,
-                    'circuit_failure_threshold',
-                    POOL_DEFAULTS.circuit_failure_threshold
-                  )}
-                  openMs={numOf(
-                    poolDraft,
-                    'circuit_open_ms',
-                    POOL_DEFAULTS.circuit_open_ms
-                  )}
-                />
-              </>
-            ) : null}
-          </fieldset>
-          <DialogFooter>
-            <Button
-              type='button'
-              variant='outline'
-              disabled={saving}
-              className='min-h-11'
-              onClick={close}
-            >
-              取消
-            </Button>
-            <Button
-              type='button'
-              disabled={saving}
-              className='min-h-11'
-              onClick={apply}
-            >
-              应用到草稿
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+                    draftMaxSwitchesCap
+                  )
+                ),
+                draftMaxSwitchesCap
+              )}
+              min={0}
+              max={draftMaxSwitchesCap}
+              unit='次'
+              fallback={draftMaxSwitchesCap}
+              onChange={(value) =>
+                updateDraft('failover', {
+                  max_account_switches: Math.min(
+                    Math.max(0, value),
+                    draftMaxSwitchesCap
+                  ),
+                })
+              }
+            />
+            <StepperSetting
+              id='failover-total'
+              label='总尝试'
+              desc='单次请求含首号、同号重试与跨号切换在内的最大尝试次数上限。'
+              value={numOf(
+                failoverDraft,
+                'max_total_attempts',
+                FAILOVER_DEFAULTS.max_total_attempts
+              )}
+              min={1}
+              max={50}
+              unit='次'
+              fallback={FAILOVER_DEFAULTS.max_total_attempts}
+              onChange={(value) =>
+                updateDraft('failover', {
+                  max_total_attempts: value,
+                })
+              }
+            />
+            <SliderSetting
+              id='failover-total-deadline'
+              label='总重试时限'
+              desc='单次请求在同号重试与跨号切换上的累计最长时间；超过后立即结束并返回最后一次错误。'
+              value={numOf(
+                failoverDraft,
+                'total_retry_deadline_ms',
+                FAILOVER_DEFAULTS.total_retry_deadline_ms
+              )}
+              min={10000}
+              max={600000}
+              step={5000}
+              format={fmtDuration}
+              fallback={FAILOVER_DEFAULTS.total_retry_deadline_ms}
+              presets={[60000, 120000, 300000, 600000]}
+              onChange={(value) =>
+                updateDraft('failover', {
+                  total_retry_deadline_ms: value,
+                })
+              }
+            />
+            <SliderSetting
+              id='failover-stream-idle'
+              label='流空闲超时'
+              desc='上游流式响应连续无事件超过此时长即判定断开；大文件 Write 可能被上游整段缓冲，设得过短容易误断。未配置时读取 KIN_STREAM_IDLE_TIMEOUT（毫秒）；保存后实例将在无进行中请求时自动热重载新值。'
+              value={numOf(
+                failoverDraft,
+                'stream_idle_timeout_ms',
+                FAILOVER_DEFAULTS.stream_idle_timeout_ms
+              )}
+              min={30000}
+              max={3600000}
+              step={30000}
+              format={fmtDuration}
+              fallback={FAILOVER_DEFAULTS.stream_idle_timeout_ms}
+              presets={[180000, 300000, 600000, 900000, 1800000]}
+              onChange={(value) =>
+                updateDraft('failover', {
+                  stream_idle_timeout_ms: value,
+                })
+              }
+            />
+            <div className='flex items-center justify-between gap-4 rounded-md border px-3 py-2.5'>
+              <div>
+                <Label htmlFor='failover-eager-tool-streaming'>
+                  工具参数流式下发
+                </Label>
+                <p className='text-xs leading-5 text-muted-foreground'>
+                  默认开启。为自定义工具附带 eager_input_streaming（与官方
+                  Claude Code 直连时的细粒度工具流式形态一致），大文件 Write
+                  边生成边下发，避免长时间静默触发空闲超时。关闭后恢复整段缓冲；客户端显式指定的值优先。
+                </p>
+              </div>
+              <Switch
+                id='failover-eager-tool-streaming'
+                checked={failoverDraft.eager_tool_streaming !== false}
+                onCheckedChange={(value) =>
+                  updateDraft('failover', { eager_tool_streaming: value })
+                }
+              />
+            </div>
+            <SliderSetting
+              id='failover-oauth-cooldown'
+              label='OAuth 401 冷却'
+              desc='账号遇到 401 认证异常后暂停调度的冷却时长；期满后自动尝试恢复候选。'
+              value={numOf(
+                failoverDraft,
+                'oauth_401_cooldown_ms',
+                FAILOVER_DEFAULTS.oauth_401_cooldown_ms
+              )}
+              min={5000}
+              max={600000}
+              step={5000}
+              format={fmtDuration}
+              fallback={FAILOVER_DEFAULTS.oauth_401_cooldown_ms}
+              presets={[30000, 60000, 120000, 300000, 600000]}
+              onChange={(value) =>
+                updateDraft('failover', {
+                  oauth_401_cooldown_ms: value,
+                })
+              }
+            />
+            <StepperSetting
+              id='failover-same-retries'
+              label='同 VM 重试'
+              desc='同一账号遇瞬态超时或连接抖动时的最大原地重试次数；设为 0 则直接切号。'
+              value={numOf(
+                failoverDraft,
+                'max_same_account_retries',
+                FAILOVER_DEFAULTS.max_same_account_retries
+              )}
+              min={0}
+              max={5}
+              unit='次'
+              fallback={FAILOVER_DEFAULTS.max_same_account_retries}
+              onChange={(value) =>
+                updateDraft('failover', {
+                  max_same_account_retries: value,
+                })
+              }
+            />
+            <SliderSetting
+              id='failover-same-delay'
+              label='同 VM 重试间隔'
+              desc='同一账号原地重试前的等待间隔；设为 0 ms 表示立即重试。'
+              value={numOf(
+                failoverDraft,
+                'same_account_retry_delay_ms',
+                FAILOVER_DEFAULTS.same_account_retry_delay_ms
+              )}
+              min={0}
+              max={5000}
+              step={100}
+              format={(ms) => (ms ? fmtDuration(ms) : '立即')}
+              fallback={FAILOVER_DEFAULTS.same_account_retry_delay_ms}
+              presets={[0, 250, 500, 1000, 2000]}
+              onChange={(value) =>
+                updateDraft('failover', {
+                  same_account_retry_delay_ms: value,
+                })
+              }
+            />
+            <SliderSetting
+              id='failover-same-hop'
+              label='同 VM 重试的上一轮耗时上限'
+              desc='仅限制按耗时判定的重试；设为 0 时不进行这类重试。'
+              value={numOf(
+                failoverDraft,
+                'same_account_retry_max_hop_ms',
+                FAILOVER_DEFAULTS.same_account_retry_max_hop_ms
+              )}
+              min={0}
+              max={30000}
+              step={500}
+              format={(ms) => (ms ? fmtDuration(ms) : '0 ms')}
+              fallback={FAILOVER_DEFAULTS.same_account_retry_max_hop_ms}
+              presets={[0, 5000, 10000, 20000, 30000]}
+              onChange={(value) =>
+                updateDraft('failover', {
+                  same_account_retry_max_hop_ms: value,
+                })
+              }
+            />
+            <ChipGroup
+              label='流式交付'
+              value={
+                failoverDraft.delivery_mode === 'verified'
+                  ? 'verified'
+                  : 'realtime'
+              }
+              options={
+                [
+                  ['realtime', 'realtime · 实时下发'],
+                  ['verified', 'verified · 校验后下发'],
+                ] as ['realtime' | 'verified', string][]
+              }
+              onChange={(value) =>
+                updateDraft('failover', { delivery_mode: value })
+              }
+            />
+          </>
+        ) : null}
+      </SettingsDialog>
     </div>
   )
 }

@@ -1,3 +1,4 @@
+import { useId } from 'react'
 import type { Vm } from '@/types/panel-vm'
 import { Checkbox } from '@/components/ui/checkbox'
 import { SlotIdentity } from '@/components/platform-chip'
@@ -17,7 +18,7 @@ export function DeleteActiveVmHint({
     return (
       <p className='mt-2 text-destructive'>
         删除 Gemini 宿主环境不可恢复：将释放已绑定的 CRAGGemini
-        席位并清除凭据与代理绑定。
+        授权名额并清除凭据与代理绑定。
       </p>
     )
   }
@@ -76,11 +77,13 @@ export function NodeGoneDeleteOption({
   checked: boolean
   onCheckedChange: (checked: boolean) => void
 }) {
+  const inputId = useId()
   if (!gone) return null
   return (
     <div>
-      <label className='flex items-center gap-2 text-sm'>
+      <label htmlFor={inputId} className='flex items-center gap-2 text-sm'>
         <Checkbox
+          id={inputId}
           checked={checked}
           onCheckedChange={(next) => onCheckedChange(next === true)}
         />

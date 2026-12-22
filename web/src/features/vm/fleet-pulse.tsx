@@ -1,10 +1,11 @@
 import { useMemo } from 'react'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
-import { fmtNum, fmtUsd, usedPctOf } from '@/lib/format'
-import { windowProbed } from '@/lib/pool-quota'
+import { fmtNum, fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
-import { vmTodayStats, vmWeekOutcome } from '@/lib/vm-usage'
+import { isRestrictedSchedule } from '@/lib/vm-status'
+import { sumVmLifetimeUsage, vmTodayStats, vmWeekOutcome } from '@/lib/vm-usage'
+import { useNow } from '@/hooks/use-now'
 import {
   Tooltip,
   TooltipContent,
@@ -13,6 +14,7 @@ import {
 import {
   ZONES,
   emptyZoneCounts,
+  vmWindows,
   zoneOf,
   type VmZone,
   type VmZoneFilter,
@@ -30,13 +32,14 @@ const HEADROOM_BUCKETS: { label: string; color: string }[] = [
 type Pulse = {
   total: number
   counts: Record<VmZone, number>
+  restricted: number
   /** 有票槽位的 7d 余量，按 20% 一档分桶。 */
   headroom: number[]
   headroomMedian: number | null
   todayCost: number
   todayReq: number
   todayTok: number
-  weekCost: number
+  lifetimeCost: number
   /** 今日花得最多的槽位，null 表示全队今天都没花钱。 */
   topBurner: { name: string; cost: number } | null
   weekKnown: boolean
@@ -44,14 +47,18 @@ type Pulse = {
   weekFail: number
 }
 
-function computePulse(vms: Vm[], accounts?: UsageAccountRow[]): Pulse {
+function computePulse(
+  vms: Vm[],
+  now: number,
+  accounts?: UsageAccountRow[]
+): Pulse {
   const counts = emptyZoneCounts()
+  let restricted = 0
   const headroom = [0, 0, 0, 0, 0]
   const remains: number[] = []
   let todayCost = 0
   let todayReq = 0
   let todayTok = 0
-  let weekCost = 0
   let weekSuccess = 0
   let weekFail = 0
   let weekKnown = false
@@ -59,8 +66,10 @@ function computePulse(vms: Vm[], accounts?: UsageAccountRow[]): Pulse {
 
   for (const vm of vms) {
     counts[zoneOf(vm)] += 1
-    if (vm.has_token && (!vm.gemini || windowProbed(vm, '7d'))) {
-      const remain = Math.max(0, 100 - usedPctOf(vm, '7d'))
+    if (isRestrictedSchedule(vm)) restricted += 1
+    const used = vmWindows(vm, now).find((w) => w.key === '7d')?.pct
+    if (used != null) {
+      const remain = Math.max(0, 100 - used)
       remains.push(remain)
       headroom[Math.min(4, Math.floor(remain / 20))] += 1
     }
@@ -72,7 +81,6 @@ function computePulse(vms: Vm[], accounts?: UsageAccountRow[]): Pulse {
       topBurner = { name: vm.name || vm.id, cost: today.today }
     }
     const week = vmWeekOutcome(vm, accounts)
-    weekCost += week.cost
     if (week.known) {
       weekKnown = true
       weekSuccess += week.success
@@ -91,12 +99,13 @@ function computePulse(vms: Vm[], accounts?: UsageAccountRow[]): Pulse {
   return {
     total: vms.length,
     counts,
+    restricted,
     headroom,
     headroomMedian,
     todayCost,
     todayReq,
     todayTok,
-    weekCost,
+    lifetimeCost: sumVmLifetimeUsage(vms, accounts).cost,
     topBurner,
     weekKnown,
     weekSuccess,
@@ -117,9 +126,12 @@ function Cell({
 }) {
   return (
     <div
-      className={cn('flex min-w-0 flex-col gap-2.5 bg-card p-3.5', className)}
+      className={cn(
+        'flex min-w-0 flex-col gap-1.5 bg-card p-2.5 sm:gap-2.5 sm:p-3.5',
+        className
+      )}
     >
-      <div className='flex items-baseline justify-between gap-2'>
+      <div className='flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5'>
         <h3 className='text-[11.5px] font-medium tracking-wide text-muted-foreground'>
           {title}
         </h3>
@@ -152,7 +164,11 @@ export function FleetPulse({
   onFilter: (next: VmZoneFilter) => void
   className?: string
 }) {
-  const pulse = useMemo(() => computePulse(vms, accounts), [vms, accounts])
+  const now = useNow()
+  const pulse = useMemo(
+    () => computePulse(vms, now, accounts),
+    [vms, now, accounts]
+  )
   const segments = ZONES.filter((z) => pulse.counts[z.key] > 0)
   const focused = filter !== 'all'
   const headroomMax = Math.max(...pulse.headroom, 1)
@@ -162,7 +178,7 @@ export function FleetPulse({
   return (
     <div
       className={cn(
-        'grid gap-px overflow-hidden rounded-xl border bg-border/60 sm:grid-cols-2 xl:grid-cols-10',
+        'grid grid-cols-2 gap-px overflow-hidden rounded-xl border bg-border/60 xl:grid-cols-10',
         className
       )}
     >
@@ -196,7 +212,7 @@ export function FleetPulse({
                   aria-pressed={filter === z.key}
                   onClick={() => onFilter(filter === z.key ? 'all' : z.key)}
                   className={cn(
-                    "flex h-8 min-w-max items-center gap-1.5 overflow-hidden rounded-[7px] px-2.5 text-xs font-semibold whitespace-nowrap before:h-3.5 before:w-[3px] before:shrink-0 before:rounded-[2px] before:bg-[color:var(--zc)] before:content-[''] motion-safe:transition-[flex-grow,opacity] motion-safe:duration-500 motion-safe:ease-[cubic-bezier(0.16,1,0.3,1)]",
+                    "flex h-8 max-w-full min-w-0 items-center gap-1.5 overflow-hidden rounded-[7px] px-2 text-xs font-semibold whitespace-nowrap transition-opacity duration-200 before:h-3.5 before:w-[3px] before:shrink-0 before:rounded-[2px] before:bg-[color:var(--zc)] before:content-[''] motion-reduce:transition-none sm:min-w-max sm:px-2.5",
                     'bg-[color:color-mix(in_oklch,var(--zc)_20%,var(--card))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--zc)_40%,transparent)]',
                     focused && filter !== z.key && 'opacity-35'
                   )}
@@ -209,8 +225,11 @@ export function FleetPulse({
                   }
                 >
                   <span className='tabular-nums'>{pulse.counts[z.key]}</span>
-                  <span className='font-medium text-muted-foreground'>
+                  <span className='min-w-0 truncate font-medium text-muted-foreground'>
                     {z.label}
+                    {z.key === 'available' && pulse.restricted > 0
+                      ? `（含受限 ${pulse.restricted}）`
+                      : ''}
                   </span>
                 </button>
               </TooltipTrigger>
@@ -236,36 +255,33 @@ export function FleetPulse({
           </span>
         }
       >
-        <div className='flex h-[46px] items-end gap-1.5'>
+        <div
+          role='group'
+          aria-label='7 天窗口余量分布'
+          className='flex h-[46px] items-end gap-1.5'
+        >
           {HEADROOM_BUCKETS.map((bucket, i) => (
-            <Tooltip key={bucket.label}>
-              <TooltipTrigger asChild>
-                <button
-                  type='button'
-                  aria-label={`余量 ${bucket.label}–${Number(bucket.label) + 20}% ${pulse.headroom[i]} 台`}
-                  className='flex h-full flex-1 cursor-default flex-col justify-end gap-1'
-                >
-                  <span className='text-center text-[10px] leading-none text-muted-foreground tabular-nums'>
-                    {pulse.headroom[i] || ''}
-                  </span>
-                  <span
-                    className='w-full rounded-[3px] motion-safe:transition-[height] motion-safe:duration-500 motion-safe:ease-[cubic-bezier(0.16,1,0.3,1)]'
-                    style={{
-                      height: pulse.headroom[i]
-                        ? `${Math.max(8, (pulse.headroom[i] / headroomMax) * 100)}%`
-                        : '2px',
-                      backgroundColor: pulse.headroom[i]
-                        ? bucket.color
-                        : 'var(--track)',
-                    }}
-                  />
-                </button>
-              </TooltipTrigger>
-              <TooltipContent>
-                余量 {bucket.label}–{Number(bucket.label) + 20}% ·{' '}
-                {pulse.headroom[i]} 台
-              </TooltipContent>
-            </Tooltip>
+            <div
+              key={bucket.label}
+              aria-label={`余量 ${bucket.label}–${Number(bucket.label) + 20}% ${pulse.headroom[i]} 台`}
+              title={`余量 ${bucket.label}–${Number(bucket.label) + 20}% · ${pulse.headroom[i]} 台`}
+              className='flex h-full flex-1 flex-col justify-end gap-1'
+            >
+              <span className='text-center text-[10px] leading-none text-muted-foreground tabular-nums'>
+                {pulse.headroom[i] || ''}
+              </span>
+              <span
+                className='w-full rounded-[3px]'
+                style={{
+                  height: pulse.headroom[i]
+                    ? `${Math.max(8, (pulse.headroom[i] / headroomMax) * 100)}%`
+                    : '2px',
+                  backgroundColor: pulse.headroom[i]
+                    ? bucket.color
+                    : 'var(--track)',
+                }}
+              />
+            </div>
           ))}
         </div>
         <div className='flex justify-between font-mono text-[10px] leading-none text-muted-foreground tabular-nums'>
@@ -282,11 +298,11 @@ export function FleetPulse({
         className='xl:col-span-2'
         meta={
           <span className='text-[11px] text-muted-foreground tabular-nums'>
-            7 天窗口 {fmtUsd(pulse.weekCost, 2)}
+            全周期总消耗 {fmtUsd(pulse.lifetimeCost, 2)}
           </span>
         }
       >
-        <div className='text-[26px] leading-none font-[590] tracking-[-0.02em] tabular-nums'>
+        <div className='text-xl leading-none font-[590] tracking-[-0.02em] tabular-nums sm:text-[26px]'>
           {fmtUsd(pulse.todayCost, 2)}
         </div>
         <div className='flex flex-col gap-1'>
@@ -316,7 +332,7 @@ export function FleetPulse({
       >
         <div
           className={cn(
-            'text-[26px] leading-none font-[590] tracking-[-0.02em] tabular-nums',
+            'text-xl leading-none font-[590] tracking-[-0.02em] tabular-nums sm:text-[26px]',
             weekRate == null
               ? 'text-muted-foreground'
               : weekRate >= 95
@@ -333,7 +349,7 @@ export function FleetPulse({
             {weekTotal > 0 ? (
               <>
                 <span
-                  className='h-full motion-safe:transition-[flex-grow] motion-safe:duration-500'
+                  className='h-full'
                   style={{
                     flexGrow: pulse.weekSuccess,
                     flexBasis: 0,

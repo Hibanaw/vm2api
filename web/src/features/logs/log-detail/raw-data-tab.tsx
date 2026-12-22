@@ -1,11 +1,13 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { RequestLogItem } from '@/types/panel-logs'
-import { Check, Copy } from 'lucide-react'
+import { Check, Copy, RefreshCw, Search, WrapText, X } from 'lucide-react'
+import { toast } from 'sonner'
 import { maskPresentedKey } from '@/lib/log-mute'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
 import { requestLogQueryOptions } from '../queries'
 
 type Section = {
@@ -50,7 +52,7 @@ function sections(item: RequestLogItem): Section[] {
       value: item.outbound_body,
       note:
         item.outbound_body_source === 'cli_final'
-          ? `CLI fetch 前的请求体${item.outbound_body_truncated ? '，已截到前 10000 token' : ''}`
+          ? `CLI fetch 前的请求体${item.outbound_body_truncated ? '，已截断' : ''}`
           : undefined,
     },
     {
@@ -86,33 +88,55 @@ function sections(item: RequestLogItem): Section[] {
     },
     { id: 'response_headers', label: '响应头', value: res?.headers },
     { id: 'hop_meta', label: '链路元数据', value: item.hop_meta },
-    {
-      id: 'cache_continuity',
-      label: '缓存连续性',
-      value: item.cache_continuity,
-    },
-    { id: 'cache_prefix', label: '缓存前缀', value: item.cache_prefix },
-    { id: 'classifier', label: '分类器', value: item.classifier },
   ]
+  if (item._truncated && present(item.preview)) {
+    const sizeParts = [
+      typeof item._original_bytes === 'number'
+        ? `原始 ${item._original_bytes.toLocaleString()} 字节`
+        : null,
+      typeof item._max_bytes === 'number'
+        ? `上限 ${item._max_bytes.toLocaleString()} 字节`
+        : null,
+    ].filter(Boolean)
+    all.push({
+      id: 'truncated_preview',
+      label: '原始记录预览（已截断）',
+      value: item.preview,
+      note:
+        sizeParts.length > 0
+          ? `${sizeParts.join(' / ')}，仅保留前段原始 JSON 预览`
+          : '超出单条 debug 记录体积上限，仅保留前段原始 JSON 预览',
+    })
+  }
   return all.filter((s) => present(s.value))
 }
 
 function CopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false)
+
+  async function handleCopy() {
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1500)
+    } catch {
+      toast.error('复制失败，请检查剪贴板权限')
+    }
+  }
+
   return (
     <Button
       type='button'
       variant='ghost'
       size='sm'
       className='h-7 gap-1 px-2 text-xs'
-      onClick={() => {
-        void navigator.clipboard.writeText(text).then(() => {
-          setCopied(true)
-          setTimeout(() => setCopied(false), 1500)
-        })
-      }}
+      onClick={() => void handleCopy()}
     >
-      {copied ? <Check className='h-3 w-3' /> : <Copy className='h-3 w-3' />}
+      {copied ? (
+        <Check className='h-3 w-3' aria-hidden='true' />
+      ) : (
+        <Copy className='h-3 w-3' aria-hidden='true' />
+      )}
       {copied ? '已复制' : '复制'}
     </Button>
   )
@@ -133,6 +157,8 @@ export function RawDataTab({
   const item = detail.data?.item as RequestLogItem | undefined
   const list = item ? sections(item) : []
   const [active, setActive] = useState<string | null>(null)
+  const [needle, setNeedle] = useState('')
+  const [wordWrap, setWordWrap] = useState(true)
 
   if (!requestId) {
     return (
@@ -141,6 +167,29 @@ export function RawDataTab({
   }
   if (detail.isLoading) {
     return <p className='text-sm text-muted-foreground'>加载原始数据…</p>
+  }
+  if (detail.isError && !list.length) {
+    return (
+      <div className='space-y-3 rounded-lg border border-destructive/40 bg-destructive/5 p-6 text-sm text-destructive'>
+        <p>
+          原始数据加载失败
+          {detail.error instanceof Error && detail.error.message
+            ? `：${detail.error.message}`
+            : ''}
+        </p>
+        {typeof detail.refetch === 'function' ? (
+          <Button
+            type='button'
+            variant='outline'
+            size='sm'
+            onClick={() => void detail.refetch()}
+          >
+            <RefreshCw className='size-3.5' aria-hidden='true' />
+            重试
+          </Button>
+        ) : null}
+      </div>
+    )
   }
   if (!list.length) {
     return (
@@ -162,8 +211,32 @@ export function RawDataTab({
 
   const current = list.find((s) => s.id === active) ?? list[0]
   const text = pretty(current.value)
+  const trimmedNeedle = needle.trim().toLowerCase()
+  const lines = trimmedNeedle ? text.split('\n') : null
+  const matchedLines =
+    lines && trimmedNeedle
+      ? lines.filter((line) => line.toLowerCase().includes(trimmedNeedle))
+      : null
+  const displayedText =
+    matchedLines != null
+      ? matchedLines.length > 0
+        ? matchedLines.join('\n')
+        : '无匹配行'
+      : text
   return (
     <div className='space-y-3'>
+      {detail.isError ? (
+        <div
+          role='alert'
+          className='rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive'
+        >
+          原始数据刷新失败
+          {detail.error instanceof Error && detail.error.message
+            ? `：${detail.error.message}`
+            : ''}
+          ，当前显示缓存内容
+        </div>
+      ) : null}
       <div className='flex flex-wrap items-center gap-2 text-xs'>
         {item?.upstream_status != null && item.upstream_status !== '' ? (
           <Badge variant='outline' className='font-mono'>
@@ -181,16 +254,29 @@ export function RawDataTab({
             入站 Key {maskPresentedKey(item.api_key_presented)}
           </Badge>
         ) : null}
+        {item?._truncated ? (
+          <Badge variant='secondary' className='font-mono'>
+            原始记录已截断
+            {typeof item._original_bytes === 'number'
+              ? ` (${(item._original_bytes / 1024 / 1024).toFixed(2)} MiB)`
+              : ''}
+          </Badge>
+        ) : null}
       </div>
-      <div className='flex flex-wrap gap-1'>
+      <div
+        role='group'
+        aria-label='原始数据分段'
+        className='flex flex-wrap gap-1'
+      >
         {list.map((s) => (
           <button
             key={s.id}
             type='button'
+            aria-pressed={s.id === current.id}
             data-active={s.id === current.id}
             onClick={() => setActive(s.id)}
             className={cn(
-              'cursor-pointer rounded-md border px-2.5 py-1 text-xs transition-colors',
+              'min-h-6 cursor-pointer rounded-md border px-2.5 py-1 text-xs transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
               'hover:bg-muted/60 data-[active=true]:border-primary/50 data-[active=true]:bg-primary/10 data-[active=true]:text-primary'
             )}
           >
@@ -199,15 +285,58 @@ export function RawDataTab({
         ))}
       </div>
       <div className='overflow-hidden rounded-lg border'>
-        <div className='flex items-center justify-between border-b bg-muted/40 px-3 py-1'>
-          <span className='text-xs text-muted-foreground'>
+        <div className='flex flex-wrap items-center justify-between gap-2 border-b bg-muted/40 px-3 py-1.5'>
+          <span className='min-w-0 text-xs break-words text-muted-foreground'>
             {current.label}
             {current.note ? ` · ${current.note}` : ''}
+            {matchedLines != null && lines
+              ? ` · 匹配 ${matchedLines.length} / ${lines.length} 行`
+              : ''}
           </span>
-          <CopyButton text={text} />
+          <div className='flex w-full flex-wrap items-center gap-1.5 sm:w-auto sm:flex-nowrap'>
+            <div className='relative w-full min-w-0 flex-1 sm:w-48 sm:flex-none'>
+              <Search className='pointer-events-none absolute top-1/2 left-2 h-3 w-3 -translate-y-1/2 text-muted-foreground' />
+              <Input
+                type='search'
+                value={needle}
+                onChange={(event) => setNeedle(event.target.value)}
+                placeholder='筛选关键字…'
+                aria-label='筛选原始数据关键字'
+                className='h-8 pr-8 pl-6 text-xs sm:h-7'
+              />
+              {needle ? (
+                <button
+                  type='button'
+                  aria-label='清空筛选'
+                  onClick={() => setNeedle('')}
+                  className='absolute top-1/2 right-1 inline-flex size-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded-sm text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:-inset-2.5'
+                >
+                  <X className='h-3 w-3' aria-hidden='true' />
+                </button>
+              ) : null}
+            </div>
+            <Button
+              type='button'
+              variant={wordWrap ? 'secondary' : 'ghost'}
+              size='sm'
+              aria-pressed={wordWrap}
+              onClick={() => setWordWrap((prev) => !prev)}
+              className='h-7 gap-1 px-2 text-xs'
+            >
+              <WrapText className='h-3 w-3' />
+              自动换行
+            </Button>
+            <CopyButton text={text} />
+          </div>
         </div>
-        <pre className='max-h-[55vh] overflow-auto bg-muted/20 p-3 font-mono text-[11px] leading-relaxed break-words whitespace-pre-wrap'>
-          {text}
+        <pre
+          data-word-wrap={wordWrap ? 'true' : 'false'}
+          className={cn(
+            'max-h-[55dvh] overflow-auto overscroll-y-auto bg-muted/20 p-3 font-mono text-xs leading-relaxed',
+            wordWrap ? 'break-all whitespace-pre-wrap' : 'whitespace-pre'
+          )}
+        >
+          {displayedText}
         </pre>
       </div>
     </div>

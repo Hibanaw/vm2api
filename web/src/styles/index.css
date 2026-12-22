@@ -19,7 +19,8 @@
     outline-offset: 2px;
   }
   html {
-    @apply overflow-x-hidden;
+    overflow-x: clip;
+    overscroll-behavior-y: none;
     color-scheme: light;
     accent-color: var(--primary);
     /* Inter 的 SF 化字形集：cv01 直角 1，cv03 开口 6/9，cv04 带尾 l，
@@ -36,6 +37,8 @@
   }
   body {
     @apply min-h-svh w-full bg-background text-foreground has-[div[data-variant='inset']]:bg-sidebar;
+    overflow-x: clip;
+    overscroll-behavior-y: none;
   }
 
   /* 字段字形：度量走等宽数字，身份走等宽，标签走 sans。 */
@@ -59,15 +62,27 @@
     font-feature-settings: 'tnum' 1;
   }
 
-  /* Override Radix scroll locking for sticky headers */
-  body[data-scroll-locked] {
-    overflow: unset !important;
+  /* Override Radix scroll locking on desktop to keep sticky headers stable;
+     preserve scroll locking on <md so drawers/dialogs don't scroll the page behind. */
+  @media (min-width: 768px) {
+    body[data-scroll-locked] {
+      overflow: unset !important;
+    }
   }
 
   /* Cursor pointer for buttons */
   button:not(:disabled),
   [role='button']:not(:disabled) {
     cursor: pointer;
+  }
+
+  /* 非鉴权脱敏输入：用 type=text + -webkit-text-security 避开 Chrome 密码管理器自动填充。 */
+  .masked-input {
+    -webkit-text-security: disc;
+  }
+  .masked-input::placeholder,
+  .masked-input::-webkit-input-placeholder {
+    -webkit-text-security: none;
   }
 
   /* Prevent focus zoom on mobile devices */
@@ -78,6 +93,19 @@
       font-size: 16px !important;
     }
   }
+}
+
+@utility pt-safe {
+  padding-top: max(env(safe-area-inset-top), 0px);
+}
+@utility pb-safe {
+  padding-bottom: max(env(safe-area-inset-bottom), 0px);
+}
+@utility pl-safe {
+  padding-left: max(env(safe-area-inset-left), 0px);
+}
+@utility pr-safe {
+  padding-right: max(env(safe-area-inset-right), 0px);
 }
 
 @utility container {
@@ -182,10 +210,20 @@
    - 保存条入场 320ms（这是本页唯一被授权的焦点动效）
    退出一律直接卸载（exit 比 enter 快的极限情况）。 */
 :root {
+  --app-header-height: 3.25rem;
   --motion-fast: 120ms;
   --motion-base: 240ms;
   --motion-slow: 320ms;
+  --motion-live-enter: 160ms;
+  --motion-live-shift: 180ms;
+  --motion-live-flash: 900ms;
+  --motion-live-flash-settle: 600ms;
   --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+}
+@media (min-width: 768px) {
+  :root {
+    --app-header-height: 4rem;
+  }
 }
 
 /* 切换 tab：内容轻微上浮进场。位移只有 6px——盯一天的工作面，
@@ -220,7 +258,7 @@
   animation: save-bar-in var(--motion-slow) var(--ease-out-expo) both;
 }
 
-/* 代理席位图：已绑席位自底向上「落座」。这是代理页唯一的入场动效，列间
+/* 代理槽位绑定图：已绑槽位自底向上「落座」。这是代理页唯一的入场动效，列间
    错峰由组件按列序写 animation-delay；只动 transform，不触发布局。 */
 @keyframes seat-rise {
   from {
@@ -249,30 +287,131 @@
   animation: countdown-shrink linear both;
 }
 
+/* ── 系统提示词页动效配置 ──────────────────────────────────────────
+   Operate 面：滑动指示器 + 层叠预览入场 + 按需展开手风琴。
+   所有位移 ≤6px，统一 --ease-out-expo；降噪偏好下仅保留状态切换，不位移。 */
+@keyframes prompt-pane-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.animate-prompt-pane-in {
+  animation: prompt-pane-in 200ms var(--ease-out-expo) both;
+}
+
+@keyframes prompt-layer-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.animate-prompt-layer-in {
+  animation: prompt-layer-in 190ms var(--ease-out-expo) both;
+}
+
+@keyframes prompt-json-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.animate-prompt-json-in {
+  animation: prompt-json-in 220ms var(--ease-out-expo) both;
+}
+
+@keyframes vm-row-detail-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.animate-vm-row-detail-in {
+  animation: vm-row-detail-in 160ms var(--ease-out-expo) both;
+}
+
+/* ── 日志页实时流式入场与终态高亮动效 ───────────────────────────────
+   入场淡入/微位移挂在内层元素（[data-logs-row-inner]），不触碰外层虚拟列表
+   定位用的 translateY；高亮使用 ::after 覆盖层，不与行背景色冲突。 */
+@keyframes logs-live-enter {
+  from {
+    opacity: 0;
+    transform: translateY(-2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.animate-logs-live-enter {
+  animation: logs-live-enter var(--motion-live-enter) var(--ease-out-expo) both;
+}
+
+@keyframes logs-live-flash {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+.prompt-sliding-thumb {
+  transition: none;
+}
+.prompt-sliding-thumb[data-animate='true'] {
+  transition:
+    transform 220ms var(--ease-out-expo),
+    opacity 150ms ease-out;
+}
+
+.prompt-accordion {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 220ms var(--ease-out-expo);
+}
+.prompt-accordion[data-open='true'] {
+  grid-template-rows: 1fr;
+}
+.prompt-accordion-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
 @media (prefers-reduced-motion: reduce) {
   /* 保留「出现」这个状态事实，去掉位移。opacity 直达终值。 */
   .animate-settings-pane-in,
   .animate-save-bar-in,
   .animate-seat-rise,
-  .animate-countdown-shrink {
+  .animate-countdown-shrink,
+  .animate-prompt-pane-in,
+  .animate-prompt-layer-in,
+  .animate-prompt-json-in,
+  .animate-vm-row-detail-in,
+  .animate-logs-live-enter {
     animation: none;
   }
-}
-
-/* 日志流式：新行背景闪一下。不用 transform，避免和虚拟列表的 translateY 抢。 */
-@keyframes log-highlight-flash {
-  0% {
-    background-color: color-mix(in oklch, var(--primary) 15%, transparent);
+  .prompt-sliding-thumb,
+  .prompt-sliding-thumb[data-animate='true'],
+  .prompt-accordion {
+    transition-duration: 0.01ms !important;
   }
-  50% {
-    background-color: color-mix(in oklch, var(--primary) 10%, transparent);
-  }
-  100% {
-    background-color: transparent;
-  }
-}
-.animate-log-highlight-flash {
-  animation: log-highlight-flash 800ms cubic-bezier(0.4, 0, 0.2, 1);
 }
 
 /* ── 欢迎页（公开落地页）────────────────────────────────────────
@@ -359,4 +498,584 @@
   .welcome-reveal-pending {
     opacity: 1;
   }
+}
+
+/* ── VM 槽位页 · 主题 2（方案 3 · 热力卡片矩阵，参考 style-3.html）──────
+   仅在 .vm-theme-ops 作用域内覆盖表面、紫灰阶、圆角与热力块 token，
+   默认控制台主题与其他页面完全不受影响。 */
+.vm-theme-ops {
+  --radius: 5px;
+  --card-r: 6px;
+  --background: oklch(0.968 0.005 285);
+  --card: oklch(1 0 0);
+  --muted: oklch(0.94 0.007 285);
+  --secondary: oklch(0.94 0.007 285);
+  --foreground: oklch(0.22 0.015 285);
+  --muted-foreground: oklch(0.43 0.016 285);
+  --text-tertiary: oklch(0.5 0.016 285);
+  --border: oklch(0 0 0 / 16%);
+  --input: oklch(0 0 0 / 16%);
+  --hairline: oklch(0 0 0 / 9%);
+  --track: oklch(0 0 0 / 11%);
+  --primary: oklch(0.48 0.17 295);
+  --primary-foreground: oklch(0.985 0.005 285);
+  --ring: oklch(0.5 0.18 295);
+  --ops-row-hover: oklch(0.985 0.004 285);
+  --ops-row-open: oklch(0.975 0.01 290);
+  --ops-head-bg: oklch(0.968 0.005 285);
+  --ops-group-bg: oklch(0.95 0.006 285);
+  --ops-drawer-bg: oklch(0.95 0.006 285);
+  --ops-link: oklch(0.45 0.18 295);
+  --ops-pro: oklch(0.48 0.17 255);
+  --ops-crag: oklch(0.6 0.17 335);
+  --ops-crag-fg: oklch(0.44 0.16 335);
+  --status-ok: oklch(0.44 0.1 160);
+  --status-ok-solid: oklch(0.62 0.14 160);
+  --status-caution: oklch(0.46 0.09 95);
+  --status-caution-solid: oklch(0.74 0.15 92);
+  --status-warn: oklch(0.49 0.13 48);
+  --status-warn-solid: oklch(0.68 0.16 50);
+  --status-bad: oklch(0.49 0.18 18);
+  --status-bad-solid: oklch(0.6 0.2 20);
+}
+.dark .vm-theme-ops {
+  --background: oklch(0.15 0.012 285);
+  --card: oklch(0.195 0.014 285);
+  --muted: oklch(0.255 0.015 285);
+  --secondary: oklch(0.255 0.015 285);
+  --foreground: oklch(0.955 0.005 285);
+  --muted-foreground: oklch(0.76 0.015 285);
+  --text-tertiary: oklch(0.66 0.015 285);
+  --border: oklch(1 0 0 / 13%);
+  --input: oklch(1 0 0 / 15%);
+  --hairline: oklch(1 0 0 / 8%);
+  --track: oklch(1 0 0 / 12%);
+  --primary: oklch(0.78 0.12 295);
+  --primary-foreground: oklch(0.15 0.012 285);
+  --ring: oklch(0.8 0.12 295);
+  --ops-row-hover: oklch(0.225 0.016 285);
+  --ops-row-open: oklch(0.245 0.022 290);
+  --ops-head-bg: oklch(0.15 0.012 285);
+  --ops-group-bg: oklch(0.175 0.013 285);
+  --ops-drawer-bg: oklch(0.125 0.012 285);
+  --ops-link: oklch(0.8 0.11 295);
+  --ops-pro: oklch(0.75 0.13 250);
+  --ops-crag: oklch(0.7 0.15 335);
+  --ops-crag-fg: oklch(0.83 0.11 335);
+  --status-ok: oklch(0.82 0.15 160);
+  --status-ok-solid: oklch(0.68 0.15 160);
+  --status-caution: oklch(0.87 0.15 98);
+  --status-caution-solid: oklch(0.83 0.15 96);
+  --status-warn: oklch(0.79 0.14 58);
+  --status-warn-solid: oklch(0.72 0.16 52);
+  --status-bad: oklch(0.76 0.15 18);
+  --status-bad-solid: oklch(0.63 0.2 20);
+}
+
+/* 方案 3 · 热力卡片矩阵：卡片状态描边 + 额度热块（底色随用量深浅变化 + 3px 底边条 + 竖线） */
+.vm-heat-card {
+  --row-bg: var(--card);
+  background: var(--row-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--card-r, 6px);
+  transition: background-color 0.12s;
+}
+.vm-heat-card:hover {
+  --row-bg: var(--ops-row-hover, var(--muted));
+}
+.vm-heat-card[aria-expanded='true'] {
+  --row-bg: var(--ops-row-open, var(--muted));
+  outline: 1px solid var(--ring);
+  outline-offset: -1px;
+}
+.vm-heat-card-max {
+  box-shadow: inset 2px 0 0 var(--ops-pro, var(--tier-max-border));
+}
+.vm-heat-card-gemini {
+  box-shadow: inset 2px 0 0 var(--tier-gemini-border);
+}
+.vm-heat-card-restricted {
+  border-color: color-mix(in oklab, var(--status-warn) 60%, var(--border));
+}
+.vm-heat-card-breaker {
+  border-color: color-mix(in oklab, var(--status-caution) 60%, var(--border));
+}
+.vm-heat-card-bad {
+  border-color: var(--status-bad);
+  border-style: dashed;
+}
+.vm-heat-card-off {
+  border-style: dotted;
+}
+
+.vm-heat-q {
+  --qc: var(--status-ok-solid);
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 0 6px 2px;
+  border-radius: 3px;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  background: color-mix(
+    in oklab,
+    var(--qc) calc(12% + var(--p, 0) * 0.46%),
+    var(--card)
+  );
+}
+.vm-heat-q-warn {
+  --qc: var(--status-warn-solid);
+}
+.vm-heat-q-bad {
+  --qc: var(--status-bad-solid);
+}
+.vm-heat-q-un {
+  background: repeating-linear-gradient(
+    135deg,
+    var(--track) 0 3px,
+    transparent 3px 7px
+  );
+}
+.vm-heat-q-na {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--hairline);
+}
+.vm-heat-q-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: transparent;
+}
+.vm-heat-q-bar > i {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: calc(var(--p, 0) * 1%);
+  max-width: 100%;
+  background: var(--qc);
+}
+.vm-heat-q-bar > b {
+  position: absolute;
+  top: -2px;
+  bottom: 0;
+  left: calc(var(--e) * 1% - 1px);
+  width: 2px;
+  background: var(--foreground);
+  border-radius: 1px;
+}
+.vm-heat-legend-bar {
+  display: inline-block;
+  width: 34px;
+  height: 12px;
+  border-radius: 2px;
+  background: linear-gradient(
+    90deg,
+    color-mix(in oklab, var(--status-ok-solid) 12%, var(--card)),
+    color-mix(in oklab, var(--status-ok-solid) 44%, var(--card)) 60%,
+    color-mix(in oklab, var(--status-warn-solid) 52%, var(--card)) 61% 85%,
+    color-mix(in oklab, var(--status-bad-solid) 60%, var(--card)) 86%
+  );
+}
+
+/* Logs Table Appearance: Font Sizes & Scoped Themes */
+[data-logs-table] {
+  --logs-font-body: 12px;
+  --logs-font-mono: 11.5px;
+  --logs-font-meta: 10.5px;
+  --logs-line-height: 1.35;
+  background-color: var(--logs-surface, var(--card));
+  border-color: var(--logs-border, var(--border));
+}
+
+[data-logs-table][data-logs-font-size='xs'] {
+  --logs-font-body: 11px;
+  --logs-font-mono: 10.5px;
+  --logs-font-meta: 9.5px;
+  --logs-line-height: 1.3;
+}
+[data-logs-table][data-logs-font-size='sm'] {
+  --logs-font-body: 12px;
+  --logs-font-mono: 11.5px;
+  --logs-font-meta: 10.5px;
+  --logs-line-height: 1.35;
+}
+[data-logs-table][data-logs-font-size='md'] {
+  --logs-font-body: 13px;
+  --logs-font-mono: 12.5px;
+  --logs-font-meta: 11px;
+  --logs-line-height: 1.4;
+}
+[data-logs-table][data-logs-font-size='lg'] {
+  --logs-font-body: 14px;
+  --logs-font-mono: 13.5px;
+  --logs-font-meta: 12px;
+  --logs-line-height: 1.45;
+}
+
+.logs-text-body {
+  font-size: var(--logs-font-body, 12px);
+  line-height: var(--logs-line-height, 1.35);
+}
+.logs-text-mono {
+  font-size: var(--logs-font-mono, 11.5px);
+  line-height: var(--logs-line-height, 1.35);
+}
+.logs-text-meta {
+  font-size: var(--logs-font-meta, 10.5px);
+  line-height: var(--logs-line-height, 1.35);
+}
+
+.logs-theme-default {
+  --logs-surface: var(--card);
+  --logs-header-bg: color-mix(in oklch, var(--muted) 45%, var(--card));
+  --logs-header-fg: color-mix(
+    in oklch,
+    var(--muted-foreground) 92%,
+    transparent
+  );
+  --logs-row-hover: color-mix(in oklch, var(--accent) 60%, transparent);
+  --logs-row-stripe: transparent;
+  --logs-border: color-mix(in oklch, var(--border) 65%, transparent);
+  --logs-accent: var(--primary);
+  --logs-accent-soft: var(--accent);
+  --logs-resize-line: var(--primary);
+  --logs-live-flash: color-mix(in oklch, var(--ok-1) 60%, transparent);
+  --logs-live-flash-settle: color-mix(in oklch, var(--ok-1) 45%, transparent);
+  --logs-live-flash-warn: color-mix(in oklch, var(--warn-1) 45%, transparent);
+  --logs-live-flash-fail: color-mix(in oklch, var(--pink-1) 45%, transparent);
+}
+.dark .logs-theme-default {
+  --logs-surface: var(--card);
+  --logs-header-bg: color-mix(in oklch, var(--muted) 40%, var(--card));
+  --logs-header-fg: color-mix(
+    in oklch,
+    var(--muted-foreground) 92%,
+    transparent
+  );
+  --logs-row-hover: color-mix(in oklch, var(--accent) 55%, transparent);
+  --logs-row-stripe: transparent;
+  --logs-border: color-mix(in oklch, var(--border) 72%, transparent);
+  --logs-accent: var(--primary);
+  --logs-accent-soft: var(--accent);
+  --logs-resize-line: var(--primary);
+  --logs-live-flash: color-mix(in oklch, var(--ok-1) 65%, transparent);
+  --logs-live-flash-settle: color-mix(in oklch, var(--ok-1) 50%, transparent);
+  --logs-live-flash-warn: color-mix(in oklch, var(--warn-1) 50%, transparent);
+  --logs-live-flash-fail: color-mix(in oklch, var(--pink-1) 50%, transparent);
+}
+
+.logs-theme-ops {
+  --logs-surface: oklch(0.992 0.004 285);
+  --logs-header-bg: oklch(0.948 0.014 290);
+  --logs-header-fg: oklch(0.38 0.055 292);
+  --logs-row-hover: oklch(0.955 0.022 295 / 68%);
+  --logs-row-stripe: oklch(0.976 0.008 288 / 55%);
+  --logs-border: oklch(0.84 0.024 290 / 60%);
+  --logs-accent: oklch(0.48 0.17 295);
+  --logs-accent-soft: oklch(0.945 0.026 295);
+  --logs-resize-line: oklch(0.5 0.18 295);
+  --logs-live-flash: color-mix(
+    in oklch,
+    var(--logs-accent-soft) 72%,
+    transparent
+  );
+  --logs-live-flash-settle: color-mix(in oklch, var(--ok-1) 45%, transparent);
+  --logs-live-flash-warn: color-mix(in oklch, var(--warn-1) 45%, transparent);
+  --logs-live-flash-fail: color-mix(in oklch, var(--pink-1) 45%, transparent);
+}
+.dark .logs-theme-ops {
+  --logs-surface: oklch(0.182 0.015 288);
+  --logs-header-bg: oklch(0.228 0.026 292);
+  --logs-header-fg: oklch(0.82 0.06 295);
+  --logs-row-hover: oklch(0.26 0.036 295 / 72%);
+  --logs-row-stripe: oklch(0.205 0.018 290 / 55%);
+  --logs-border: oklch(0.75 0.06 295 / 20%);
+  --logs-accent: oklch(0.78 0.12 295);
+  --logs-accent-soft: oklch(0.27 0.04 295);
+  --logs-resize-line: oklch(0.78 0.14 295);
+  --logs-live-flash: color-mix(
+    in oklch,
+    var(--logs-accent-soft) 75%,
+    transparent
+  );
+  --logs-live-flash-settle: color-mix(in oklch, var(--ok-1) 50%, transparent);
+  --logs-live-flash-warn: color-mix(in oklch, var(--warn-1) 50%, transparent);
+  --logs-live-flash-fail: color-mix(in oklch, var(--pink-1) 50%, transparent);
+}
+
+.logs-theme-claude {
+  --logs-surface: oklch(0.994 0.006 48);
+  --logs-header-bg: oklch(0.952 0.022 44);
+  --logs-header-fg: oklch(0.4 0.08 41);
+  --logs-row-hover: oklch(0.954 0.03 42 / 68%);
+  --logs-row-stripe: oklch(0.978 0.01 46 / 55%);
+  --logs-border: oklch(0.84 0.038 42 / 55%);
+  --logs-accent: oklch(0.62 0.14 41);
+  --logs-accent-soft: oklch(0.948 0.03 42);
+  --logs-resize-line: oklch(0.68 0.13 41);
+  --logs-live-flash: color-mix(
+    in oklch,
+    var(--logs-accent-soft) 72%,
+    transparent
+  );
+  --logs-live-flash-settle: color-mix(in oklch, var(--ok-1) 45%, transparent);
+  --logs-live-flash-warn: color-mix(in oklch, var(--warn-1) 45%, transparent);
+  --logs-live-flash-fail: color-mix(in oklch, var(--pink-1) 45%, transparent);
+}
+.dark .logs-theme-claude {
+  --logs-surface: oklch(0.185 0.013 42);
+  --logs-header-bg: oklch(0.232 0.024 41);
+  --logs-header-fg: oklch(0.84 0.075 44);
+  --logs-row-hover: oklch(0.268 0.038 41 / 72%);
+  --logs-row-stripe: oklch(0.208 0.016 42 / 55%);
+  --logs-border: oklch(0.74 0.085 41 / 20%);
+  --logs-accent: oklch(0.74 0.13 41);
+  --logs-accent-soft: oklch(0.275 0.045 41);
+  --logs-resize-line: oklch(0.74 0.14 41);
+  --logs-live-flash: color-mix(
+    in oklch,
+    var(--logs-accent-soft) 75%,
+    transparent
+  );
+  --logs-live-flash-settle: color-mix(in oklch, var(--ok-1) 50%, transparent);
+  --logs-live-flash-warn: color-mix(in oklch, var(--warn-1) 50%, transparent);
+  --logs-live-flash-fail: color-mix(in oklch, var(--pink-1) 50%, transparent);
+}
+
+.logs-theme-openai {
+  --logs-surface: oklch(0.993 0.005 155);
+  --logs-header-bg: oklch(0.948 0.024 155);
+  --logs-header-fg: oklch(0.36 0.085 155);
+  --logs-row-hover: oklch(0.95 0.032 155 / 68%);
+  --logs-row-stripe: oklch(0.976 0.01 155 / 55%);
+  --logs-border: oklch(0.82 0.045 155 / 55%);
+  --logs-accent: oklch(0.48 0.135 155);
+  --logs-accent-soft: oklch(0.945 0.032 155);
+  --logs-resize-line: oklch(0.56 0.155 155);
+  --logs-live-flash: color-mix(
+    in oklch,
+    var(--logs-accent-soft) 72%,
+    transparent
+  );
+  --logs-live-flash-settle: color-mix(in oklch, var(--ok-1) 45%, transparent);
+  --logs-live-flash-warn: color-mix(in oklch, var(--warn-1) 45%, transparent);
+  --logs-live-flash-fail: color-mix(in oklch, var(--pink-1) 45%, transparent);
+}
+.dark .logs-theme-openai {
+  --logs-surface: oklch(0.175 0.014 155);
+  --logs-header-bg: oklch(0.22 0.026 155);
+  --logs-header-fg: oklch(0.83 0.09 155);
+  --logs-row-hover: oklch(0.255 0.04 155 / 72%);
+  --logs-row-stripe: oklch(0.198 0.018 155 / 55%);
+  --logs-border: oklch(0.72 0.095 155 / 20%);
+  --logs-accent: oklch(0.76 0.15 155);
+  --logs-accent-soft: oklch(0.26 0.045 155);
+  --logs-resize-line: oklch(0.74 0.16 155);
+  --logs-live-flash: color-mix(
+    in oklch,
+    var(--logs-accent-soft) 75%,
+    transparent
+  );
+  --logs-live-flash-settle: color-mix(in oklch, var(--ok-1) 50%, transparent);
+  --logs-live-flash-warn: color-mix(in oklch, var(--warn-1) 50%, transparent);
+  --logs-live-flash-fail: color-mix(in oklch, var(--pink-1) 50%, transparent);
+}
+
+.logs-theme-gemini {
+  --logs-surface: oklch(0.993 0.005 218);
+  --logs-header-bg: oklch(0.948 0.024 216);
+  --logs-header-fg: oklch(0.36 0.095 218);
+  --logs-row-hover: oklch(0.95 0.03 216 / 68%);
+  --logs-row-stripe: oklch(0.976 0.01 218 / 55%);
+  --logs-border: oklch(0.82 0.048 216 / 55%);
+  --logs-accent: oklch(0.52 0.14 215);
+  --logs-accent-soft: oklch(0.945 0.03 215);
+  --logs-resize-line: oklch(0.58 0.145 215);
+  --logs-live-flash: color-mix(
+    in oklch,
+    var(--logs-accent-soft) 72%,
+    transparent
+  );
+  --logs-live-flash-settle: color-mix(in oklch, var(--ok-1) 45%, transparent);
+  --logs-live-flash-warn: color-mix(in oklch, var(--warn-1) 45%, transparent);
+  --logs-live-flash-fail: color-mix(in oklch, var(--pink-1) 45%, transparent);
+}
+.dark .logs-theme-gemini {
+  --logs-surface: oklch(0.176 0.015 220);
+  --logs-header-bg: oklch(0.222 0.028 218);
+  --logs-header-fg: oklch(0.83 0.088 215);
+  --logs-row-hover: oklch(0.258 0.042 216 / 72%);
+  --logs-row-stripe: oklch(0.2 0.018 218 / 55%);
+  --logs-border: oklch(0.72 0.1 215 / 20%);
+  --logs-accent: oklch(0.76 0.135 215);
+  --logs-accent-soft: oklch(0.262 0.046 215);
+  --logs-resize-line: oklch(0.74 0.145 215);
+  --logs-live-flash: color-mix(
+    in oklch,
+    var(--logs-accent-soft) 75%,
+    transparent
+  );
+  --logs-live-flash-settle: color-mix(in oklch, var(--ok-1) 50%, transparent);
+  --logs-live-flash-warn: color-mix(in oklch, var(--warn-1) 50%, transparent);
+  --logs-live-flash-fail: color-mix(in oklch, var(--pink-1) 50%, transparent);
+}
+
+[data-logs-table] [data-logs-header] {
+  background-color: var(
+    --logs-header-bg,
+    color-mix(in oklch, var(--muted) 45%, var(--card))
+  );
+  color: var(--logs-header-fg, var(--muted-foreground));
+  border-bottom-color: var(--logs-border, var(--border));
+}
+
+[data-logs-table] [data-logs-row] {
+  border-bottom-color: var(
+    --logs-border,
+    color-mix(in oklch, var(--border) 60%, transparent)
+  );
+  transition:
+    transform var(--motion-live-shift) var(--ease-out-expo),
+    background-color 150ms cubic-bezier(0.4, 0, 0.2, 1),
+    border-color 150ms cubic-bezier(0.4, 0, 0.2, 1),
+    color 150ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+[data-logs-table][data-remeasuring='true'] [data-logs-row],
+[data-logs-table][data-resizing='true'] [data-logs-row] {
+  transition: none;
+}
+
+[data-logs-table]
+  [data-logs-row][data-live-enter='enter']
+  > [data-logs-row-inner] {
+  animation: logs-live-enter var(--motion-live-enter) var(--ease-out-expo) both;
+}
+
+[data-logs-table] [data-logs-row][data-live-enter]::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 5;
+}
+
+[data-logs-table] [data-logs-row][data-live-enter='enter']::after {
+  background: var(--logs-live-flash);
+  animation: logs-live-flash var(--motion-live-flash) ease-out both;
+}
+
+[data-logs-table] [data-logs-row][data-live-enter='settle']::after {
+  background: var(--logs-live-flash-settle);
+  animation: logs-live-flash var(--motion-live-flash-settle) ease-out both;
+}
+
+[data-logs-table] [data-logs-row][data-live-enter='warn']::after {
+  background: var(--logs-live-flash-warn);
+  animation: logs-live-flash var(--motion-live-flash-settle) ease-out both;
+}
+
+[data-logs-table] [data-logs-row][data-live-enter='fail']::after {
+  background: var(--logs-live-flash-fail);
+  animation: logs-live-flash var(--motion-live-flash-settle) ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-logs-table] [data-logs-row] {
+    transition: none;
+  }
+  [data-logs-table]
+    [data-logs-row][data-live-enter='enter']
+    > [data-logs-row-inner] {
+    animation: none;
+  }
+  [data-logs-table] [data-logs-row][data-live-enter]::after,
+  [data-logs-table] [data-logs-row][data-live-enter='enter']::after,
+  [data-logs-table] [data-logs-row][data-live-enter='settle']::after,
+  [data-logs-table] [data-logs-row][data-live-enter='warn']::after,
+  [data-logs-table] [data-logs-row][data-live-enter='fail']::after {
+    animation: none;
+    opacity: 0.55;
+    transition: opacity 0s 1.6s;
+  }
+}
+
+[data-logs-table]
+  [data-logs-row][data-row-even='true']:not([data-error-row]):not(
+    [data-in-flight='true']
+  ) {
+  background-color: var(--logs-row-stripe, transparent);
+}
+
+[data-logs-table]
+  [data-logs-row]:hover:not([data-error-row]):not([data-in-flight='true']),
+[data-logs-table]
+  [data-logs-row]:focus-visible:not([data-error-row]):not(
+    [data-in-flight='true']
+  ) {
+  background-color: var(
+    --logs-row-hover,
+    color-mix(in oklch, var(--accent) 50%, transparent)
+  );
+}
+
+[data-logs-table] [data-logs-row]:focus-visible {
+  box-shadow: inset 2px 0 0 var(--logs-accent, var(--primary));
+}
+
+[data-logs-table][data-resizing='true'] {
+  user-select: none;
+  cursor: col-resize;
+}
+
+[data-logs-table] [data-logs-resize-handle] {
+  position: absolute;
+  top: 0;
+  right: -4px;
+  bottom: 0;
+  width: 8px;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+[data-logs-table]
+  [data-logs-header]
+  [data-col]:last-child
+  [data-logs-resize-handle] {
+  right: 0;
+}
+
+[data-logs-table] [data-logs-resize-handle]::after {
+  content: '';
+  width: 2px;
+  height: 55%;
+  border-radius: 9999px;
+  background-color: color-mix(
+    in oklch,
+    var(--logs-border, var(--border)) 95%,
+    transparent
+  );
+  opacity: 0.45;
+  transition:
+    background-color 120ms ease,
+    height 120ms ease,
+    opacity 120ms ease;
+}
+
+[data-logs-table] [data-logs-resize-handle]:hover::after,
+[data-logs-table] [data-logs-resize-handle]:focus-visible::after,
+[data-logs-table] [data-logs-resize-handle][data-resizing='true']::after {
+  height: 100%;
+  opacity: 1;
+  background-color: var(--logs-resize-line, var(--primary));
 }

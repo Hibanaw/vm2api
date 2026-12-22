@@ -5,6 +5,7 @@ export type ViewId =
   | 'cluster'
   | 'vm'
   | 'import'
+  | 'pools'
   | 'specs'
   | 'billing'
   | 'crag-subscription'
@@ -19,6 +20,7 @@ export type ViewId =
   | 'statistics'
   | 'database'
   | 'settings'
+  | 'plugins'
   | 'users'
   | 'wrap'
 
@@ -27,6 +29,7 @@ export const VIEW_TITLES: Record<ViewId, string> = {
   cluster: '集群',
   vm: '虚拟机',
   import: '导入',
+  pools: '分组池',
   specs: '规格',
   billing: '计费',
   'crag-subscription': '订阅 CRAG',
@@ -41,6 +44,7 @@ export const VIEW_TITLES: Record<ViewId, string> = {
   statistics: '统计',
   database: '数据库',
   settings: '设置',
+  plugins: '插件',
   users: '用户',
   wrap: '内核',
 }
@@ -74,7 +78,10 @@ export const ROUTE_VIEWS = {
   '/logs': 'logs',
   '/cluster': 'cluster',
   '/vm': 'vm',
+  // 账号生命周期页面对所有拥有虚拟机视图的角色开放（admin / super / user），租户后端按归属隔离。
+  '/lifecycles': 'vm',
   '/import': 'import',
+  '/pools': 'pools',
   '/specs': 'specs',
   '/proxies': 'proxies',
   '/billing': 'billing',
@@ -86,6 +93,7 @@ export const ROUTE_VIEWS = {
   '/anthropic': 'anthropic',
   '/keys': 'keys',
   '/settings': 'settings',
+  '/plugins': 'plugins',
   '/wrap': 'wrap',
   '/database': 'database',
   '/users': 'users',

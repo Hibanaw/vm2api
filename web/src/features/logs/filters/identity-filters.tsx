@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { UsageLogFilterOptions } from '@/types/panel-usage-logs'
 import {
@@ -25,9 +25,11 @@ import { FilterCombobox } from './filter-combobox'
 const ALL = '__all__'
 
 function SessionIdInput({
+  id,
   value,
   onChange,
 }: {
+  id: string
   value: string | undefined
   onChange: (value: string | undefined) => void
 }) {
@@ -48,6 +50,7 @@ function SessionIdInput({
     <Popover open={open && draft.trim().length >= 2} onOpenChange={setOpen}>
       <PopoverAnchor asChild>
         <Input
+          id={id}
           value={draft}
           placeholder='搜索 Session ID...'
           onFocus={() => setOpen(true)}
@@ -58,7 +61,7 @@ function SessionIdInput({
         />
       </PopoverAnchor>
       <PopoverContent
-        className='w-[320px] p-0'
+        className='w-[min(320px,calc(100vw-2rem))] max-w-[calc(100vw-2rem)] p-0'
         align='start'
         onOpenAutoFocus={(event) => event.preventDefault()}
       >
@@ -67,6 +70,12 @@ function SessionIdInput({
             {suggestions.isFetching && !suggestions.data ? (
               <div className='p-2 text-center text-sm text-muted-foreground'>
                 加载中...
+              </div>
+            ) : suggestions.isError && !suggestions.data ? (
+              <div className='p-2 text-center text-sm text-destructive'>
+                {suggestions.error instanceof Error && suggestions.error.message
+                  ? `Session 建议加载失败：${suggestions.error.message}`
+                  : 'Session 建议加载失败'}
               </div>
             ) : (
               <CommandEmpty>未找到匹配的 Session ID</CommandEmpty>
@@ -111,12 +120,36 @@ export function IdentityFilters({
   const keys = (options?.keys ?? []).filter(
     (key) => !filters.userId || key.userId === filters.userId
   )
+  const vmOptions = (options?.vms ?? []).map((vm) => {
+    const code = vm.code?.trim()
+    const email = vm.email?.trim()
+    const baseName = vm.name?.trim()
+    const label = code
+      ? email
+        ? `${code} (${email})`
+        : baseName && baseName !== code
+          ? `${code} · ${baseName}`
+          : code
+      : email
+        ? baseName && baseName !== email
+          ? `${email} · ${baseName}`
+          : email
+        : baseName || vm.id
+    return {
+      id: vm.id,
+      name: label,
+      searchText: [code, email, baseName, vm.id].filter(Boolean).join(' '),
+    }
+  })
+  const id = useId()
   return (
-    <div className='grid gap-4 sm:grid-cols-2'>
+    <div className='grid gap-3 sm:grid-cols-2 sm:gap-4'>
       {isAdmin ? (
-        <div className='space-y-2'>
-          <Label>用户</Label>
+        <div className='min-w-0 space-y-2'>
+          <Label htmlFor={`${id}-u`}>用户</Label>
           <FilterCombobox
+            id={`${id}-u`}
+            ariaLabel='用户'
             value={filters.userId}
             options={options?.users ?? []}
             allLabel='全部用户'
@@ -129,8 +162,8 @@ export function IdentityFilters({
           />
         </div>
       ) : null}
-      <div className='space-y-2'>
-        <Label>API 密钥</Label>
+      <div className='min-w-0 space-y-2'>
+        <Label htmlFor={`${id}-k`}>API 密钥</Label>
         <Select
           value={filters.keyId ?? ALL}
           disabled={optionsLoading}
@@ -138,7 +171,7 @@ export function IdentityFilters({
             onChange({ ...filters, keyId: value === ALL ? undefined : value })
           }
         >
-          <SelectTrigger className='w-full'>
+          <SelectTrigger id={`${id}-k`} className='w-full'>
             <SelectValue
               placeholder={optionsLoading ? '加载中...' : '全部密钥'}
             />
@@ -154,22 +187,25 @@ export function IdentityFilters({
         </Select>
       </div>
       {isAdmin ? (
-        <div className='space-y-2'>
-          <Label>虚拟机</Label>
+        <div className='min-w-0 space-y-2'>
+          <Label htmlFor={`${id}-v`}>虚拟机</Label>
           <FilterCombobox
+            id={`${id}-v`}
+            ariaLabel='虚拟机'
             value={filters.vmId}
-            options={options?.vms ?? []}
+            options={vmOptions}
             allLabel='全部虚拟机'
-            searchPlaceholder='搜索虚拟机...'
+            searchPlaceholder='搜索编号 / 邮箱 / 虚拟机...'
             emptyLabel='未找到匹配的虚拟机'
             loading={optionsLoading}
             onChange={(vmId) => onChange({ ...filters, vmId })}
           />
         </div>
       ) : null}
-      <div className='space-y-2'>
-        <Label>Session ID</Label>
+      <div className='min-w-0 space-y-2'>
+        <Label htmlFor={`${id}-s`}>Session ID</Label>
         <SessionIdInput
+          id={`${id}-s`}
           value={filters.sessionId}
           onChange={(sessionId) => onChange({ ...filters, sessionId })}
         />

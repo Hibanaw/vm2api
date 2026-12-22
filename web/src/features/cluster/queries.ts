@@ -1,4 +1,4 @@
-import { queryOptions } from '@tanstack/react-query'
+import { keepPreviousData, queryOptions } from '@tanstack/react-query'
 import type {
   ClusterNodePatch,
   ClusterNodeUpdateProbe,
@@ -14,14 +14,57 @@ import { api } from '@/lib/api'
 
 export const CLUSTER_NODES_KEY = ['panel', 'cluster', 'nodes'] as const
 
-export function clusterNodesQueryOptions(refetchInterval = 5000) {
+/** 节点存在非稳态（连接中/退避/安装/待探测）时 5s 轮询，全部稳态时退避到 20s。 */
+export const CLUSTER_NODES_ACTIVE_POLL_MS = 5000
+export const CLUSTER_NODES_STEADY_POLL_MS = 20_000
+
+export function isClusterNodeTransitioning(node: ClusterApiNode): boolean {
+  if (
+    node.link.state === 'connecting' ||
+    node.link.state === 'backoff' ||
+    node.link.state === 'idle'
+  ) {
+    return true
+  }
+  if (node.install?.status === 'running') return true
+  if (node.direct_link?.state === 'pending') return true
+  return false
+}
+
+export function clusterNodesRefetchInterval(
+  status: string,
+  nodes?: readonly ClusterApiNode[]
+): number {
+  if (status === 'error' || !nodes) return CLUSTER_NODES_STEADY_POLL_MS
+  return nodes.some(isClusterNodeTransitioning)
+    ? CLUSTER_NODES_ACTIVE_POLL_MS
+    : CLUSTER_NODES_STEADY_POLL_MS
+}
+
+const CLUSTER_NODES_PATH = '/api/panel/cluster/nodes'
+
+export function clusterNodesQueryOptions(
+  refetchInterval: number | false | 'adaptive' = false,
+  creatorAccount?: string
+) {
   return queryOptions({
-    queryKey: CLUSTER_NODES_KEY,
-    queryFn: () =>
-      api<{ items: ClusterApiNode[] }>('/api/panel/cluster/nodes').then(
-        (d) => d.items
-      ),
-    refetchInterval,
+    queryKey: creatorAccount
+      ? [...CLUSTER_NODES_KEY, 'creators', creatorAccount]
+      : CLUSTER_NODES_KEY,
+    queryFn: ({ signal }): Promise<ClusterApiNode[]> =>
+      api<{ items: ClusterApiNode[] }>(
+        creatorAccount
+          ? `${CLUSTER_NODES_PATH}?include_created_by=1`
+          : CLUSTER_NODES_PATH,
+        { signal }
+      ).then((d) => d.items),
+    placeholderData: keepPreviousData,
+    refetchInterval:
+      refetchInterval === 'adaptive'
+        ? (query) =>
+            clusterNodesRefetchInterval(query.state.status, query.state.data)
+        : refetchInterval,
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: false,
   })
 }
@@ -32,8 +75,10 @@ export const CLUSTER_LOCAL_KEY = ['panel', 'cluster', 'local'] as const
 export function clusterLocalQueryOptions() {
   return queryOptions({
     queryKey: CLUSTER_LOCAL_KEY,
-    queryFn: () => api<ClusterLocalStatus>('/api/panel/cluster/local'),
+    queryFn: ({ signal }) =>
+      api<ClusterLocalStatus>('/api/panel/cluster/local', { signal }),
     refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: false,
     retry: false,
   })
@@ -58,6 +103,7 @@ export function dockerContainersQueryOptions(nodeId: string, enabled: boolean) {
       ).then((d) => d.items),
     enabled,
     refetchInterval: enabled ? 5000 : false,
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: false,
     retry: false,
   })
@@ -135,6 +181,7 @@ export function slotImageJobQueryOptions(
     enabled: enabled && !!nodeId && !!kernel,
     refetchInterval: (query) =>
       query.state.data?.status === 'running' ? 3000 : false,
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: false,
     retry: false,
   })

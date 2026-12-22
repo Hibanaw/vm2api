@@ -1,9 +1,6 @@
-import { useQueryClient } from '@tanstack/react-query'
+import { lazy, Suspense } from 'react'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
-import { Download, RefreshCw } from 'lucide-react'
-import { toast } from 'sonner'
-import { api } from '@/lib/api'
 import {
   expiresAtToMs,
   fmtResetClock,
@@ -14,24 +11,27 @@ import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
 import { vmCostLedger } from '@/lib/vm-usage'
 import { useNow } from '@/hooks/use-now'
-import { Button } from '@/components/ui/button'
-import type { GeminiEnvironment } from '@/features/import/gemini-environments'
-import {
-  geminiResource,
-  syncGeminiEnvironment,
-  useGeminiBusy,
-  useGeminiMutation,
-} from '@/features/import/gemini-operations'
 import { ActiveUsageAction } from '@/features/vm/active-usage-action'
-import { ClaudeResetActions } from '@/features/vm/claude-reset-actions'
+import { CompactResetActions } from '@/features/vm/claude-reset-compact'
 import { OpenaiQuotaActions } from '@/features/vm/openai-quota-actions'
 import { riskFg, UsageMeter } from '@/features/vm/usage-meter'
-import { vmWindows, type WindowReadout } from '@/features/vm/vm-rack-model'
+import {
+  codexWindowMode,
+  vmWindows,
+  type WindowReadout,
+} from '@/features/vm/vm-rack-model'
 import {
   windowTargetLabel,
   windowTiming,
   type WindowTiming,
 } from '@/features/vm/window-timing'
+
+// Gemini 的查询按钮只在页面上有 Gemini 槽位时下载；占位与按钮同高，不跳动。
+const GeminiQuotaActions = lazy(() =>
+  import('@/features/vm/gemini-quota-actions').then((m) => ({
+    default: m.GeminiQuotaActions,
+  }))
+)
 
 /**
  * 请求 / 用量窗口 / 成本三块共用的行高。列表里三列并排时，
@@ -171,74 +171,20 @@ export function ClaudeQuotaObservations({ vm, now }: { vm: Vm; now: number }) {
   )
 }
 
-function GeminiQuotaActions({ vm }: { vm: Vm }) {
-  const qc = useQueryClient()
-  const busy = useGeminiBusy()
-  const env = vm.gemini
-  const action = useGeminiMutation({
-    mutationFn: (kind: 'refresh' | 'models') =>
-      api<GeminiEnvironment>(`${geminiResource(vm.id)}/${kind}`, {
-        method: 'POST',
-      }),
-    onSuccess: async (updated, kind) => {
-      await syncGeminiEnvironment(qc, updated)
-      toast.success(
-        kind === 'refresh' ? '已刷新 Gemini 账号与额度' : '已拉取可用模型'
-      )
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
-  if (!env) return null
-  const canRefresh =
-    (env.auth_state === 'authorized' || env.auth_state === 'reauth_required') &&
-    env.proxy_ready !== false
-  const canModels = env.auth_state === 'authorized' && env.proxy_ready !== false
-  return (
-    <div
-      data-row-actions
-      className='flex flex-wrap items-center gap-1'
-      onClick={(event) => event.stopPropagation()}
-      onKeyDown={(event) => event.stopPropagation()}
-    >
-      <Button
-        type='button'
-        size='sm'
-        variant='ghost'
-        className='h-6 gap-1 px-1.5 text-[11px] text-muted-foreground'
-        disabled={busy || !canRefresh}
-        loading={action.isPending && action.variables === 'refresh'}
-        title='刷新上游账号状态与配额窗口'
-        onClick={() => action.mutate('refresh')}
-      >
-        <RefreshCw className='size-3' />
-        刷新数据
-      </Button>
-      <Button
-        type='button'
-        size='sm'
-        variant='ghost'
-        className='h-6 gap-1 px-1.5 text-[11px] text-muted-foreground'
-        disabled={busy || !canModels}
-        loading={action.isPending && action.variables === 'models'}
-        title='从上游重新拉取可调用模型列表'
-        onClick={() => action.mutate('models')}
-      >
-        <Download className='size-3' />
-        拉取模型
-      </Button>
-    </div>
-  )
-}
-
 /** GPT 槽：刷新额度和积分 / 使用重置券；Claude 完整 OAuth：原生限额查询 / 重置；Gemini：刷新数据 / 拉取模型。 */
 export function VmQuotaActions({ vm, now }: { vm: Vm; now: number }) {
-  if (vm.gemini) return <GeminiQuotaActions vm={vm} />
-  return isCodexVm(vm) ? (
-    <OpenaiQuotaActions vm={vm} compact now={now} />
-  ) : (
+  if (vm.gemini) {
+    return (
+      <Suspense fallback={<div className='h-6' />}>
+        <GeminiQuotaActions vm={vm} />
+      </Suspense>
+    )
+  }
+  if (isCodexVm(vm)) return <OpenaiQuotaActions vm={vm} compact now={now} />
+  return (
     <div className='flex flex-wrap items-center gap-1'>
       <ActiveUsageAction vm={vm} />
-      <ClaudeResetActions vm={vm} compact now={now} />
+      <CompactResetActions vm={vm} />
     </div>
   )
 }
@@ -264,7 +210,7 @@ export function VmUsageWindows({
   const hasToken = Boolean(vm.has_token)
   return (
     <div className={cn('grid min-w-0 gap-1', className)}>
-      {vmWindows(vm).map((w) => (
+      {vmWindows(vm, now).map((w) => (
         <WindowRow
           key={w.key}
           w={w}
@@ -282,6 +228,13 @@ export function VmUsageWindows({
 const LEDGER_GRID =
   'grid grid-cols-[2.25rem_minmax(max-content,1fr)_max-content] items-center gap-x-2 gap-y-1'
 
+export function hideEmptyFiveHourCost(
+  vm: Vm,
+  row: { cost: number; tokens: number }
+) {
+  return !row.cost && !row.tokens && codexWindowMode(vm) === 'weekly_only'
+}
+
 /**
  * 成本账：5H / 7D / 总计 × 费用 · token。整页每台槽位的费用与 token
  * 只在这里出现一次，官方价口径。
@@ -298,6 +251,7 @@ export function VmCostLedger({
   return (
     <div className={cn(LEDGER_GRID, 'min-w-0', className)}>
       {vmCostLedger(vm, accounts).map((r) => {
+        if (r.key === '5h' && hideEmptyFiveHourCost(vm, r)) return null
         const total = r.key === 'total'
         return (
           <div
@@ -411,77 +365,6 @@ export function WindowBar({
         <UsageMeter value={w.pct} size={size} ticks={false} />
       )}
       <TimeTick pct={timing.targetPct} />
-    </div>
-  )
-}
-
-/** 列表行内：5H / 7D / Fable 横排，每格 百分比 + 条 + 倒计时。 */
-export function VmUsageWindowsInline({ vm, now }: { vm: Vm; now: number }) {
-  const hasToken = Boolean(vm.has_token)
-  return (
-    <div className='grid min-w-0 grid-cols-3 gap-2.5'>
-      {vmWindows(vm).map((w) => {
-        const timing = windowTiming(w, now)
-        const left = hasToken ? resetCountdown(w.reset, now) : null
-        const full = w.pct != null && w.pct >= 100
-        return (
-          <div
-            key={w.key}
-            className='min-w-0'
-            title={
-              hasToken && expiresAtToMs(w.reset)
-                ? `重置于 ${fmtResetClock(w.reset)}`
-                : undefined
-            }
-          >
-            <div className='flex items-baseline justify-between gap-1 text-[11px]'>
-              <span className='font-medium text-muted-foreground'>
-                {w.label}
-              </span>
-              {w.note ? null : (
-                <span
-                  className={cn(
-                    'font-mono font-semibold tabular-nums',
-                    w.pct == null ? MUTED_NUM : w.pct >= 70 && riskFg(w.pct)
-                  )}
-                >
-                  {w.pct == null ? '—' : `${w.pct.toFixed(0)}%`}
-                </span>
-              )}
-            </div>
-            {w.note ? (
-              <div
-                className='mt-0.5 truncate text-[11px] font-medium text-[color:var(--status-warn)]'
-                title={w.note}
-              >
-                {w.note}
-              </div>
-            ) : (
-              <>
-                <div className='mt-1'>
-                  <WindowBar w={w} timing={timing} />
-                </div>
-                <div
-                  className={cn(
-                    'mt-0.5 truncate font-mono text-[10.5px] tabular-nums',
-                    full
-                      ? 'text-[color:var(--status-bad)]'
-                      : 'text-muted-foreground'
-                  )}
-                >
-                  {w.pct == null
-                    ? '未探测'
-                    : left
-                      ? full
-                        ? `${left}后恢复`
-                        : left
-                      : '未开窗'}
-                </div>
-              </>
-            )}
-          </div>
-        )
-      })}
     </div>
   )
 }

@@ -1,3 +1,10 @@
+import {
+  DEFAULT_MODE_B_BUILDER_PROFILE,
+  MODE_B_BUILDER_PROFILES,
+  MODE_B_MAX_BUILDERS_MAX,
+  MODE_B_MAX_BUILDERS_MIN,
+  type ModeBBuilderProfile,
+} from '@/types/panel-routing'
 import type { OpenAIQuotaPolicy, QuotaTierPolicy } from '@/types/panel-vm'
 import {
   cacheTtlFromCompat,
@@ -7,10 +14,22 @@ import { SEAT_CAP_MAX } from '@/components/scheduler-viz'
 import { SETTINGS_TAB_LABELS, type SettingsTabId } from './navigation'
 import {
   cchEnabledFromCompat,
+  countTokensEnabledFromCompat,
+  countTokensModeFromCompat,
+  preservePrunedToolResultsFromCompat,
   sessionIdleTtlFromInference,
   thinkingDisplayFromCompat,
+  toolResultPruneCacheMibFromCompat,
 } from './protocol-authority'
-import { numberOf, openaiPolicy, recordOf } from './quota-values'
+import {
+  dailySessionGateError,
+  normalizeDailySessionGate,
+  numberOf,
+  openaiPolicy,
+  recordOf,
+} from './quota-values'
+
+export { dailySessionGateError, normalizeDailySessionGate }
 
 type Obj = Record<string, unknown>
 type RedactionRule = { kind?: string; prefix?: string; regex?: string }
@@ -20,19 +39,26 @@ export const READONLY_ROUTING_KEYS = new Set([
   'sessions',
   'max_body_bytes',
   'max_body_mib',
+  'debug_body_chars_fallback',
 ])
 
-/** 与后端 DEFAULT_POOL_ROUTING 及 src/config/routing.json 预置默认值一致。 */
+/** 与后端 DEFAULT_POOL_ROUTING 及 config/routing.json 预置默认值一致。 */
 export const POOL_DEFAULTS = {
   queue_max: 50,
-  seat_budget_reserve_pct: 0.02,
-  sticky_wait_timeout_ms: 45000,
   fallback_wait_timeout_ms: 30000,
-  circuit_failure_threshold: 3,
-  circuit_open_ms: 30000,
+  unbound_idle_first_window_seconds: 300,
+}
+
+export function normalizeIdleFirstWindowSeconds(value: unknown): number | null {
+  if (value === undefined || value === null || value === '') return null
+  if (typeof value === 'string' && value.trim() === '') return null
+  const n = Number(value)
+  if (!Number.isFinite(n)) return null
+  return Math.min(86400, Math.max(0, Math.round(n)))
 }
 
 export const FAILOVER_DEFAULTS = {
+  max_accounts_per_request: 4,
   max_same_account_retries: 3,
   same_account_retry_delay_ms: 500,
   max_account_switches: 3,
@@ -45,8 +71,44 @@ export const FAILOVER_DEFAULTS = {
   eager_tool_streaming: true,
 }
 
-export const DEFAULT_CODEX_USER_AGENT = 'codex_cli_rs/0.170.0 (linux x86_64)'
+export const DEFAULT_CODEX_USER_AGENT = 'auto'
+export const BUILTIN_CODEX_CLIENT_VERSION = '0.180.0'
 const CODEX_CATALOG_VERSION_RE = /^v?\d+\.\d+\.\d+$/i
+const CODEX_PRODUCT_UA_VERSION_RE = /\bcodex[^\s/]*\/v?(\d+\.\d+\.\d+)\b/i
+const GENERIC_UA_SLASH_VERSION_RE = /\/v?(\d+\.\d+\.\d+)(?=$|[\s);,/+-])/i
+const BARE_SEMVER_RE = /(?:^|\s)v?(\d+\.\d+\.\d+)(?=$|[\s);,/+-])/i
+
+export {
+  DEFAULT_MODE_B_BUILDER_PROFILE,
+  MODE_B_BUILDER_PROFILES,
+  MODE_B_MAX_BUILDERS_MAX,
+  MODE_B_MAX_BUILDERS_MIN,
+  type ModeBBuilderProfile,
+}
+
+export function normalizeModeBBuilderProfile(
+  value: unknown
+): ModeBBuilderProfile {
+  const raw = String(value ?? '')
+    .trim()
+    .toLowerCase()
+  return (MODE_B_BUILDER_PROFILES as readonly string[]).includes(raw)
+    ? (raw as ModeBBuilderProfile)
+    : DEFAULT_MODE_B_BUILDER_PROFILE
+}
+
+export function normalizeModeBMaxBuilders(value: unknown): number | null {
+  if (value == null || value === '') return null
+  const n = Number(value)
+  if (
+    !Number.isInteger(n) ||
+    n < MODE_B_MAX_BUILDERS_MIN ||
+    n > MODE_B_MAX_BUILDERS_MAX
+  ) {
+    return null
+  }
+  return n
+}
 
 export const REDACTION_WORD_LIMIT = 256
 export const REDACTION_WORD_BYTES = 1024
@@ -60,6 +122,8 @@ export const LOGGING_RETAIN_DAYS_MIN = 1
 export const LOGGING_RETAIN_DAYS_MAX = 90
 export const LOGGING_MAX_MB_MIN = 0
 export const LOGGING_MAX_MB_MAX = 102400
+export const DEBUG_BODY_CHARS_MIN = 1000
+export const DEBUG_BODY_CHARS_MAX = 500_000
 
 const DEFAULT_RETAIN_DAYS = 7
 const DEFAULT_DEBUG_RETAIN_DAYS = 3
@@ -107,6 +171,56 @@ export function codexCatalogVersionError(value: unknown): string | null {
   if (!trimmed || trimmed.toLowerCase() === 'auto') return null
   if (CODEX_CATALOG_VERSION_RE.test(trimmed)) return null
   return 'Codex 目录客户端版本仅支持 auto 或语义版本号（例如 0.170.0 / v0.170.0）'
+}
+
+export type CodexUserAgentNotice =
+  | {
+      kind: 'auto'
+      raw: string
+      version: null
+    }
+  | {
+      kind: 'stale_override' | 'manual_override'
+      raw: string
+      version: string | null
+    }
+
+/** 从手填 codex.user_agent 中提取客户端语义版本号（如 codex_cli_rs/0.170.0 -> 0.170.0）。 */
+export function extractCodexUserAgentVersion(value: unknown): string | null {
+  const trimmed = String(value ?? '').trim()
+  if (!trimmed || trimmed.toLowerCase() === 'auto') return null
+  const match =
+    CODEX_PRODUCT_UA_VERSION_RE.exec(trimmed) ??
+    GENERIC_UA_SLASH_VERSION_RE.exec(trimmed) ??
+    BARE_SEMVER_RE.exec(trimmed)
+  return match ? match[1] : null
+}
+
+/** 比较两个三段式语义版本号（a < b 返回 -1，a === b 返回 0，a > b 返回 1）。 */
+export function compareSemver(a: string, b: string): number {
+  const pa = a.split('.').map(Number)
+  const pb = b.split('.').map(Number)
+  for (let i = 0; i < 3; i += 1) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0)
+    if (diff !== 0) return diff > 0 ? 1 : -1
+  }
+  return 0
+}
+
+/** 判定手填 codex.user_agent 是否为持久化覆盖以及是否低于当前内置默认版本。 */
+export function inspectCodexUserAgent(
+  value: unknown,
+  builtinVersion: string = BUILTIN_CODEX_CLIENT_VERSION
+): CodexUserAgentNotice {
+  const trimmed = String(value ?? '').trim()
+  if (!trimmed || trimmed.toLowerCase() === 'auto') {
+    return { kind: 'auto', raw: 'auto', version: null }
+  }
+  const version = extractCodexUserAgentVersion(trimmed)
+  if (version && compareSemver(version, builtinVersion) < 0) {
+    return { kind: 'stale_override', raw: trimmed, version }
+  }
+  return { kind: 'manual_override', raw: trimmed, version }
 }
 
 function analyzeRedactionTextList(raw: unknown, label: string) {
@@ -217,6 +331,7 @@ export type LoggingValidation = {
   blockingError: string | null
   retainDaysError: string | null
   debugRetainDaysError: string | null
+  debugBodyCharsError: string | null
   maxMbError: string | null
 }
 
@@ -233,6 +348,15 @@ export function validateLoggingDraft(logging: Obj): LoggingValidation {
     DEFAULT_DEBUG_RETAIN_DAYS
   )
   const maxMb = strictIntOf(logging.max_mb, DEFAULT_MAX_MB)
+  const chars = logging.debug_body_chars
+  const debugBodyCharsError =
+    chars != null &&
+    (typeof chars !== 'number' ||
+      !Number.isInteger(chars) ||
+      chars < DEBUG_BODY_CHARS_MIN ||
+      chars > DEBUG_BODY_CHARS_MAX)
+      ? `单条 Debug 字符上限须为 ${DEBUG_BODY_CHARS_MIN}–${DEBUG_BODY_CHARS_MAX} 的整数，或留空使用自动值`
+      : null
 
   const retainDaysError =
     retain === null ||
@@ -259,9 +383,13 @@ export function validateLoggingDraft(logging: Obj): LoggingValidation {
 
   return {
     blockingError:
-      retainDaysError || debugRetainDaysError || maxMbError || null,
+      retainDaysError ||
+      debugRetainDaysError ||
+      debugBodyCharsError ||
+      maxMbError,
     retainDaysError,
     debugRetainDaysError,
+    debugBodyCharsError,
     maxMbError,
   }
 }
@@ -309,6 +437,11 @@ export function changedRoutingSections(
   return changed
 }
 
+const SIGNATURE_KEYS = [
+  'preserve_thinking_signatures',
+  'craggemini_preserve_thought_signatures',
+] as const
+
 const SECTION_TAB_HINT: Record<string, SettingsTabId> = {
   sticky: 'sticky',
   pool: 'pool',
@@ -320,6 +453,7 @@ const SECTION_TAB_HINT: Record<string, SettingsTabId> = {
   gemini: 'gemini-config',
   compatibility: 'protocol',
   inference: 'protocol',
+  oauth: 'protocol',
   redaction: 'redaction',
   official_cc: 'init',
   health_probe: 'health',
@@ -339,11 +473,17 @@ export function dirtySettingsTabLabels(
     if (section === 'failover') {
       const df = objOf(draft, 'failover')
       const sf = objOf(server, 'failover')
-      if (!sameJson(df.max_request_mib, sf.max_request_mib)) tabs.add('quota')
+      if (!sameJson(df.max_request_mib, sf.max_request_mib))
+        tabs.add('request-size')
+      if (!sameJson(df.signature_repair, sf.signature_repair)) {
+        tabs.add('thinking-signatures')
+      }
       const dfRest = { ...df }
       const sfRest = { ...sf }
       delete dfRest.max_request_mib
       delete sfRest.max_request_mib
+      delete dfRest.signature_repair
+      delete sfRest.signature_repair
       if (!sameJson(dfRest, sfRest)) tabs.add('pool')
       continue
     }
@@ -352,7 +492,15 @@ export function dirtySettingsTabLabels(
       const si = objOf(server, 'inference')
       if (
         !sameJson(di.session_slots, si.session_slots) ||
-        !sameJson(di.prewarm_enabled, si.prewarm_enabled)
+        !sameJson(di.prewarm_enabled, si.prewarm_enabled) ||
+        !sameJson(
+          normalizeModeBBuilderProfile(di.mode_b_builder_profile),
+          normalizeModeBBuilderProfile(si.mode_b_builder_profile)
+        ) ||
+        !sameJson(
+          normalizeModeBMaxBuilders(di.mode_b_max_builders),
+          normalizeModeBMaxBuilders(si.mode_b_max_builders)
+        )
       ) {
         tabs.add('pool')
       }
@@ -369,6 +517,11 @@ export function dirtySettingsTabLabels(
       const scRest = { ...sc }
       delete dcRest.min_max_tokens
       delete scRest.min_max_tokens
+      for (const key of SIGNATURE_KEYS) {
+        if (!sameJson(dc[key], sc[key])) tabs.add('thinking-signatures')
+        delete dcRest[key]
+        delete scRest[key]
+      }
       if (!sameJson(dcRest, scRest)) tabs.add('protocol')
       continue
     }
@@ -380,6 +533,8 @@ export function dirtySettingsTabLabels(
 
 /**
  * 构建 PUT /api/panel/routing 请求体：
+ * - 有服务端快照时仅提交实际发生变更的顶层配置段，避免保存通知等无关设置时
+ *   误触发 Claude kernel 同步、Gemini 宿主热更新或覆写并发修改；
  * - 按实际变更的配置段归一化，而不是按当前激活 tab；
  * - 绝不覆写 ProtocolPane 未暴露的 compatibility 字段（如 overlay_preset、persona_park、cache_breakpoints）。
  */
@@ -392,19 +547,69 @@ export function buildRoutingSavePayload(
   telemetryOptIn: boolean
 } {
   const changedSections = changedRoutingSections(draft, server)
-  const body: Obj = { ...draft }
+  const body: Obj = server
+    ? Object.fromEntries(
+        [...changedSections]
+          .filter(
+            (key) =>
+              Object.prototype.hasOwnProperty.call(draft, key) &&
+              draft[key] !== undefined
+          )
+          .map((key) => [key, draft[key]])
+      )
+    : { ...draft }
   for (const key of READONLY_ROUTING_KEYS) delete body[key]
 
   if (changedSections.has('compatibility')) {
     const compat = objOf(body, 'compatibility')
-    body.compatibility = {
-      ...compat,
-      cache_ttl: cacheTtlFromCompat(compat),
-      detect_proxied_official_cc: detectProxiedOfficialCcFromCompat(compat),
-      claude_code_only: compat.claude_code_only === true,
-      official_cc_passthrough: compat.official_cc_passthrough === true,
-      cch_enabled: cchEnabledFromCompat(compat),
-      thinking_display: thinkingDisplayFromCompat(compat),
+    const previous = objOf(server, 'compatibility')
+    const signaturePatch: Obj = {}
+    const other = { ...compat }
+    const otherPrevious = { ...previous }
+    for (const key of SIGNATURE_KEYS) {
+      if (
+        Object.prototype.hasOwnProperty.call(compat, key) &&
+        !sameJson(compat[key], previous[key])
+      ) {
+        signaturePatch[key] = compat[key] === true
+      }
+      delete other[key]
+      delete otherPrevious[key]
+    }
+    body.compatibility = sameJson(other, otherPrevious)
+      ? signaturePatch
+      : {
+          ...other,
+          ...signaturePatch,
+          cache_ttl: cacheTtlFromCompat(compat),
+          count_tokens: countTokensEnabledFromCompat(compat),
+          count_tokens_mode: countTokensModeFromCompat(compat),
+          detect_proxied_official_cc: detectProxiedOfficialCcFromCompat(compat),
+          claude_code_only: compat.claude_code_only === true,
+          official_cc_passthrough: compat.official_cc_passthrough === true,
+          cch_enabled: cchEnabledFromCompat(compat),
+          thinking_display: thinkingDisplayFromCompat(compat),
+          preserve_pruned_tool_results:
+            preservePrunedToolResultsFromCompat(compat),
+          tool_result_prune_cache_mib:
+            toolResultPruneCacheMibFromCompat(compat),
+        }
+  }
+  if (changedSections.has('failover') && server) {
+    const failover = objOf(body, 'failover')
+    const previous = objOf(server, 'failover')
+    const rest = { ...failover }
+    const restPrevious = { ...previous }
+    delete rest.signature_repair
+    delete restPrevious.signature_repair
+    if (
+      Object.prototype.hasOwnProperty.call(failover, 'signature_repair') &&
+      !sameJson(failover.signature_repair, previous.signature_repair) &&
+      sameJson(rest, restPrevious)
+    ) {
+      body.failover = {
+        signature_repair: failover.signature_repair === true,
+      }
     }
   }
   if (changedSections.has('inference')) {
@@ -412,21 +617,86 @@ export function buildRoutingSavePayload(
     body.inference = {
       ...inference,
       session_idle_ttl_seconds: sessionIdleTtlFromInference(inference),
+      mode_b_builder_profile: normalizeModeBBuilderProfile(
+        inference.mode_b_builder_profile
+      ),
+      mode_b_max_builders: normalizeModeBMaxBuilders(
+        inference.mode_b_max_builders
+      ),
     }
   }
   if (changedSections.has('official_cc')) {
     const official = objOf(body, 'official_cc')
     body.official_cc = { ...official, inference: 'cli-hop' }
   }
+  if (changedSections.has('pool')) {
+    const pool = objOf(body, 'pool')
+    const nextPool: Obj = { ...pool }
+    if (Object.prototype.hasOwnProperty.call(pool, 'strategy')) {
+      nextPool.strategy = normalizeMainPoolStrategy(pool.strategy)
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(
+        pool,
+        'unbound_idle_first_window_seconds'
+      )
+    ) {
+      nextPool.unbound_idle_first_window_seconds =
+        normalizeIdleFirstWindowSeconds(pool.unbound_idle_first_window_seconds)
+    }
+    body.pool = nextPool
+  }
   if (changedSections.has('codex')) {
     const codex = objOf(body, 'codex')
     const version = String(codex.catalog_client_version ?? '').trim()
     const ua = String(codex.user_agent ?? '').trim()
-    body.codex = {
+    const codexPool = recordOf(codex.pool)
+    const nextCodex: Obj = {
       ...codex,
       catalog_client_version: version || 'auto',
-      user_agent: ua || DEFAULT_CODEX_USER_AGENT,
+      user_agent:
+        !ua || ua.toLowerCase() === 'auto' ? DEFAULT_CODEX_USER_AGENT : ua,
     }
+    if (Object.prototype.hasOwnProperty.call(codexPool, 'strategy')) {
+      nextCodex.pool = {
+        ...codexPool,
+        strategy: normalizeOptionalMainPoolStrategy(codexPool.strategy),
+      }
+    }
+    body.codex = nextCodex
+  }
+  if (changedSections.has('gemini')) {
+    const gemini = objOf(body, 'gemini')
+    const geminiPool = recordOf(gemini.pool)
+    if (Object.prototype.hasOwnProperty.call(geminiPool, 'strategy')) {
+      body.gemini = {
+        ...gemini,
+        pool: {
+          ...geminiPool,
+          strategy: normalizeOptionalMainPoolStrategy(geminiPool.strategy),
+        },
+      }
+    }
+  }
+  if (changedSections.has('quota')) {
+    const quota = objOf(body, 'quota')
+    if (Object.prototype.hasOwnProperty.call(quota, 'daily_session_gate')) {
+      body.quota = {
+        ...quota,
+        daily_session_gate: normalizeDailySessionGate(quota.daily_session_gate),
+      }
+    }
+  }
+
+  const oauth = objOf(body, 'oauth')
+  if (Object.prototype.hasOwnProperty.call(oauth, 'captcha_solver')) {
+    const solver = objOf(oauth, 'captcha_solver')
+    const nextSolver: Obj = {
+      base_url: String(solver.base_url ?? ''),
+      client_key: String(solver.client_key ?? ''),
+    }
+    if (solver.clear_client_key === true) nextSolver.clear_client_key = true
+    body.oauth = { ...oauth, captcha_solver: nextSolver }
   }
 
   const telemetryOptIn =
@@ -436,11 +706,52 @@ export function buildRoutingSavePayload(
   return { body, changedSections, telemetryOptIn }
 }
 
+function captchaSolverDraftError(draft: Obj): string | undefined {
+  const oauth = objOf(draft, 'oauth')
+  if (!Object.prototype.hasOwnProperty.call(oauth, 'captcha_solver'))
+    return undefined
+  const solver = objOf(oauth, 'captcha_solver')
+  const baseUrl = String(solver.base_url ?? '').trim()
+  const clientKey = String(solver.client_key ?? '').trim()
+  const clear = solver.clear_client_key === true
+  if (clear) {
+    return baseUrl || clientKey
+      ? '清除 hCaptcha 解码配置时 URL 和 client key 必须同时为空'
+      : undefined
+  }
+  const hasKey = Boolean(clientKey || solver.client_key_set === true)
+  if (Boolean(baseUrl) !== hasKey) {
+    return 'hCaptcha 解码服务 URL 和 client key 必须同时填写'
+  }
+  if (!baseUrl) return undefined
+  let parsed: URL
+  try {
+    parsed = new URL(baseUrl)
+  } catch {
+    return 'hCaptcha 解码服务 URL 必须是有效的 HTTP(S) 地址'
+  }
+  if (
+    !['http:', 'https:'].includes(parsed.protocol) ||
+    !parsed.hostname ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    return 'hCaptcha 解码服务 URL 不得包含凭据、查询参数或片段'
+  }
+  return undefined
+}
+
 /** 保存前跨页签校验：有阻塞错误时禁掉 SaveBar 保存按钮并给出原因。 */
 export function computeSettingsBlockedReason(
   draft: Obj,
   changedSections: Set<string>
 ): string | undefined {
+  if (changedSections.has('oauth')) {
+    const err = captchaSolverDraftError(draft)
+    if (err) return err
+  }
   if (changedSections.has('redaction')) {
     const err = validateRedactionDraft(objOf(draft, 'redaction')).blockingError
     if (err) return err
@@ -456,7 +767,8 @@ export function computeSettingsBlockedReason(
     if (err) return err
   }
   if (changedSections.has('quota')) {
-    const err = exhaustionGuardOrderError(objOf(draft, 'quota'))
+    const quota = objOf(draft, 'quota')
+    const err = exhaustionGuardOrderError(quota) || dailySessionGateError(quota)
     if (err) return err
   }
   return undefined
@@ -487,11 +799,11 @@ export function settingsSaveToast({
       warning = true
       parts.push(
         updated > 0
-          ? `kernel 配置已热更新 ${updated} 个槽，${skipped} 个槽跳过或同步失败`
-          : `${skipped} 个槽 kernel 配置跳过或同步失败`
+          ? `kernel 配置已热更新 ${updated} 个实例，${skipped} 个实例跳过或同步失败`
+          : `${skipped} 个实例 kernel 配置跳过或同步失败`
       )
     } else if (updated > 0) {
-      parts.push(`kernel 配置已热更新 ${updated} 个槽`)
+      parts.push(`kernel 配置已热更新 ${updated} 个实例`)
     } else if (
       changedSections.has('compatibility') ||
       changedSections.has('inference')
@@ -589,19 +901,53 @@ function quotaGatesSnapshot(source: Obj | undefined) {
   }
 }
 
+function dailySessionGateSnapshot(source: Obj | undefined) {
+  const quota = objOf(source, 'quota')
+  return normalizeDailySessionGate(quota.daily_session_gate)
+}
+
 export type SettingsPendingCards = {
   sticky: { binding: boolean; ttl: boolean; outbound: boolean }
   pool: { strategy: boolean; seats: boolean; queue: boolean }
-  quota: { gates: boolean; concurrency: boolean; rpm: boolean }
+  quota: {
+    gates: boolean
+    concurrency: boolean
+    rpm: boolean
+    dailySessions: boolean
+  }
   openai: {
+    strategy?: boolean
     gates: boolean
     concurrency: boolean
     rpm: boolean
     sessions: boolean
   }
+  gemini: {
+    strategy: boolean
+  }
 }
 
-/** 按卡片管理的字段切片逐一计算 13 张摘要卡的「待保存」状态（P3-02）。 */
+export function normalizeMainPoolStrategy(
+  raw: unknown
+): 'balanced' | 'fill' | 'cache_first' | 'weekly_pace' {
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  if (value === 'weekly_pace') return value
+  if (value === 'fill' || value === 'cache_first') return value
+  return 'balanced'
+}
+
+export function normalizeOptionalMainPoolStrategy(
+  raw: unknown
+): 'balanced' | 'fill' | 'cache_first' | 'weekly_pace' | null {
+  const value = raw == null ? '' : String(raw).trim()
+  if (!value || value.toLowerCase() === 'inherit') return null
+  return normalizeMainPoolStrategy(value)
+}
+
+export const normalizePoolStrategy = normalizeMainPoolStrategy
+export const normalizeOptionalPoolStrategy = normalizeOptionalMainPoolStrategy
+
+/** 按卡片管理的字段切片逐一计算摘要卡的「待保存」状态（P3-02）。 */
 export function computePendingCards(
   draft: Obj,
   server: Obj | undefined
@@ -610,12 +956,21 @@ export function computePendingCards(
     return {
       sticky: { binding: false, ttl: false, outbound: false },
       pool: { strategy: false, seats: false, queue: false },
-      quota: { gates: false, concurrency: false, rpm: false },
+      quota: {
+        gates: false,
+        concurrency: false,
+        rpm: false,
+        dailySessions: false,
+      },
       openai: {
+        strategy: false,
         gates: false,
         concurrency: false,
         rpm: false,
         sessions: false,
+      },
+      gemini: {
+        strategy: false,
       },
     }
   }
@@ -640,45 +995,47 @@ export function computePendingCards(
   return {
     sticky: {
       binding: (ds.enabled !== false) !== (ss.enabled !== false),
-      ttl: Number(ds.ttl_seconds ?? 86400) !== Number(ss.ttl_seconds ?? 86400),
+      ttl:
+        Number(ds.session_ttl_seconds ?? ds.ttl_seconds ?? 86400) !==
+          Number(ss.session_ttl_seconds ?? ss.ttl_seconds ?? 86400) ||
+        Number(ds.machine_ttl_seconds ?? 604800) !==
+          Number(ss.machine_ttl_seconds ?? 604800),
       outbound:
         String(ds.outbound_session || 'rebuild') !==
         String(ss.outbound_session || 'rebuild'),
     },
     pool: {
       strategy:
-        (dp.strategy === 'fill' ? 'fill' : 'balanced') !==
-          (sp.strategy === 'fill' ? 'fill' : 'balanced') ||
-        (dp.reset_priority !== false) !== (sp.reset_priority !== false),
+        normalizeMainPoolStrategy(dp.strategy) !==
+          normalizeMainPoolStrategy(sp.strategy) ||
+        (dp.reset_priority !== false) !== (sp.reset_priority !== false) ||
+        (normalizeIdleFirstWindowSeconds(
+          dp.unbound_idle_first_window_seconds
+        ) ?? POOL_DEFAULTS.unbound_idle_first_window_seconds) !==
+          (normalizeIdleFirstWindowSeconds(
+            sp.unbound_idle_first_window_seconds
+          ) ?? POOL_DEFAULTS.unbound_idle_first_window_seconds),
       seats: !sameJson(
         [
           numberOf(di.session_slots, 20),
           di.prewarm_enabled === true,
+          normalizeModeBBuilderProfile(di.mode_b_builder_profile),
+          normalizeModeBMaxBuilders(di.mode_b_max_builders),
           dp.max_primary_sessions ?? null,
           dp.max_subagents_per_session ?? null,
-          numberOf(
-            dp.seat_budget_reserve_pct,
-            POOL_DEFAULTS.seat_budget_reserve_pct
-          ),
         ],
         [
           numberOf(si.session_slots, 20),
           si.prewarm_enabled === true,
+          normalizeModeBBuilderProfile(si.mode_b_builder_profile),
+          normalizeModeBMaxBuilders(si.mode_b_max_builders),
           sp.max_primary_sessions ?? null,
           sp.max_subagents_per_session ?? null,
-          numberOf(
-            sp.seat_budget_reserve_pct,
-            POOL_DEFAULTS.seat_budget_reserve_pct
-          ),
         ]
       ),
       queue: !sameJson(
         [
           numberOf(dp.queue_max, POOL_DEFAULTS.queue_max),
-          numberOf(
-            dp.sticky_wait_timeout_ms,
-            POOL_DEFAULTS.sticky_wait_timeout_ms
-          ),
           numberOf(
             dp.fallback_wait_timeout_ms,
             POOL_DEFAULTS.fallback_wait_timeout_ms
@@ -686,10 +1043,6 @@ export function computePendingCards(
         ],
         [
           numberOf(sp.queue_max, POOL_DEFAULTS.queue_max),
-          numberOf(
-            sp.sticky_wait_timeout_ms,
-            POOL_DEFAULTS.sticky_wait_timeout_ms
-          ),
           numberOf(
             sp.fallback_wait_timeout_ms,
             POOL_DEFAULTS.fallback_wait_timeout_ms
@@ -725,14 +1078,38 @@ export function computePendingCards(
           tierField(st, k, 'max_rpm', CLAUDE_TIER_DEFAULTS[k].max_rpm)
         )
       ),
+      dailySessions: !sameJson(
+        dailySessionGateSnapshot(draft),
+        dailySessionGateSnapshot(server)
+      ),
     },
     openai: {
+      strategy:
+        normalizeOptionalMainPoolStrategy(
+          recordOf(objOf(draft, 'codex').pool).strategy
+        ) !==
+        normalizeOptionalMainPoolStrategy(
+          recordOf(objOf(server, 'codex').pool).strategy
+        ),
       gates:
         dqOpenai.limit_5h !== sqOpenai.limit_5h ||
-        dqOpenai.limit_7d !== sqOpenai.limit_7d,
+        dqOpenai.limit_7d !== sqOpenai.limit_7d ||
+        (dqOpenai.new_session_ratio ?? 0) !==
+          (sqOpenai.new_session_ratio ?? 0) ||
+        (dqOpenai.daily_session_limit ?? 0) !==
+          (sqOpenai.daily_session_limit ?? 0),
       concurrency: dqOpenai.max_concurrency !== sqOpenai.max_concurrency,
       rpm: dqOpenai.max_rpm !== sqOpenai.max_rpm,
       sessions: dqOpenai.max_sessions !== sqOpenai.max_sessions,
+    },
+    gemini: {
+      strategy:
+        normalizeOptionalMainPoolStrategy(
+          recordOf(objOf(draft, 'gemini').pool).strategy
+        ) !==
+        normalizeOptionalMainPoolStrategy(
+          recordOf(objOf(server, 'gemini').pool).strategy
+        ),
     },
   }
 }

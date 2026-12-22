@@ -1,6 +1,6 @@
 # API 用法
 
-协议口默认本机 `:8787`（生产可用 nginx 反代）。本文只写 **现在代码里的客户端契约**。面板口见 [PANEL_API.md](PANEL_API.md)。出站行为见 [PROTOCOL.md](PROTOCOL.md)。
+协议口默认本机 `:8787`（生产可用 nginx 反代）。本文只写 **现在代码里的客户端契约**（对外 `/v1` 接口契约保持稳定；内部 Node Legacy 调度残余/协议整流/旧风控/本地缓存业务层计划在 `1.5.15` / `v1.5.150` 系列后下线，详见 [技术路线](技术路线.md#5-和实现目录的对应)）。面板口见 [PANEL_API.md](PANEL_API.md)。出站行为见 [PROTOCOL.md](PROTOCOL.md)。
 
 ```mermaid
 flowchart LR
@@ -34,7 +34,7 @@ x-api-key: sk-vm-…
 | 方法 | 路径 | 入站 | 出站给客户端 |
 |------|------|------|--------------|
 | `POST` | `/v1/messages` 或 `/messages` | Anthropic Messages | Anthropic Messages / SSE |
-| `POST` | `/v1/messages/count_tokens` 或 `/messages/count_tokens` | Anthropic count_tokens | Setup/API Key → `{ input_tokens }`；OAuth → 5H/7D（同 `/v1/usage`）。**默认关**，见下 |
+| `POST` | `/v1/messages/count_tokens` 或 `/messages/count_tokens` | Anthropic count_tokens | 仅本地 CJK 感知与结构化开销估算 `{ input_tokens }`，不请求上游、不选号、不绑定 sticky、不耗 RPM 与计费。**默认开**（显式 `false` 关），见下 |
 | `GET` | `/v1/usage` | — | 当前账户 5H/7D，Claude 与 GPT 均可（`unit=percent_used`） |
 | `GET` | `/v1/me/quota` | — | 本 Key 的额度、窗口、RPM、并发，以及现在会不会被拦（只限托管 Key） |
 | `GET` | `/v1/me/usage` | — | 本 Key 今天 / 近 7 天 / 近 30 天用量（按模型）和最近请求（只限托管 Key） |
@@ -42,9 +42,16 @@ x-api-key: sk-vm-…
 | `POST` | `/v1/completions` 或 `/completions` | OpenAI Completions | OpenAI Completions |
 | `POST` | `/v1/responses` 或 `/responses` | OpenAI Responses | OpenAI Responses |
 | `GET` + Upgrade | `/v1/responses` 或 `/responses` | Responses WebSocket | JSON `response.*` 帧，不包 SSE |
-| `GET` | `/v1/models` | — | 本地模型策略目录；启用且上游声明 `priority` 的 GPT 可公开 `<model>-fast` 别名 |
+| `GET` | `/v1/models`（或 `/models`） | — | 本地模型策略目录（含 Anthropic/Google 对齐的能力字段）；启用且上游声明 `priority` 的 GPT 可公开 `<model>-fast` 别名 |
+| `GET` | `/v1beta/models` · `/v1beta/models/:model` | — | Google Gemini 格式模型目录与单模型条目（需 Gemini 或 `all` 密钥） |
 | `POST` | `/v1/images/generations` 或 `/images/generations` | OpenAI Images JSON | Codex Images JSON |
 | `POST` | `/v1/images/edits` 或 `/images/edits` | OpenAI Images JSON / multipart | Codex Images JSON |
+| `POST` | `/v1/audio/transcriptions` 或 `/audio/transcriptions` | OpenAI 转录 multipart | OpenAI 转录 `json` / `text` / `verbose_json` / `srt` / `vtt`（仅 Rust 网关，见下） |
+| `POST` | `/v1/openai/backend-api/files`、`…/files/:file_id/uploaded`、`…/ps/mcp` | JSON / JSON-RPC | Codex 视频直传与理解（仅 Rust 网关，见下） |
+| `POST` | `/v1/files` 或 `/files` | `multipart/form-data` · JSON · 原始二进制 | Codex 三段式上传结果（`file_id`/`id`、`uri`、`download_url` 等，仅 Rust 网关，见下） |
+| `POST` | `/v1/realtime/calls` 或 `/realtime/calls` | SDP offer（JSON / `application/sdp` / multipart） | SDP answer + `Location` / `x-kin-realtime-call-id`（仅 Rust 网关，见下） |
+| `GET` + Upgrade | `/v1/realtime?call_id=…` · `/v1/realtime/calls/:call_id` | Realtime Sideband WebSocket | 双向透传 Text / Binary / Ping / Pong / Close（普通 GET 返回 426，仅 Rust 网关） |
+| `POST` | `/v1/realtime/calls/:call_id/hangup` 或 `/realtime/calls/:call_id/hangup` | 可选 JSON / 空体 | 透传挂断并立即清理 `call_id` 归属登记（仅 Rust 网关） |
 | `GET` | `/health` · `/` · `/v1/meta` | 无鉴权 | 能力 / 限制 / 计数 |
 
 上游 hop **永远** `stream: true`。客户端 `stream: true` 收 SSE；`stream: false` 或 `x-kin-delivery: verified` 由网关聚合成 JSON。
@@ -53,9 +60,59 @@ OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 
 
 别名路径（无 `/v1` 前缀）与上表相同处理函数。
 
+### 音频转录 `/v1/audio/transcriptions`
+
+`multipart/form-data` 字段：`file`（必填，单个文件）、`model`（必填）、`language`（ISO-639-1，可选）、`prompt`（可选，作为拼写/上下文提示）、`response_format`（`json` 默认 · `text` · `verbose_json` · `srt` · `vtt`）、`temperature`（0–1）。不支持 `stream: true`。
+
+- **鉴权与计费**：先鉴权再读上传体，未带 Key 直接 401。转录经统一数据面以 Gemini `generateContent` 执行，与普通 Gemini 请求同样经过 Key Scope、RPM/额度、并发、选号、切号与计费；用量日志的路径记为 `/v1/audio/transcriptions`。Key 的 `allowed_models` 按**实际执行的 Gemini 模型**校验。
+- **模型路由**：`whisper-1`、`gpt-4o-transcribe`、`gpt-4o-mini-transcribe` 映射到 `gemini-3.8-flash`；也可直接传支持音频的 `gemini-*` 模型。图像、嵌入、TTS、Live 类模型与非 Gemini 模型返回 400 `model_not_supported`。
+- **文件校验**：以容器魔数判定类型（WAV、MP3/MPEG 帧、AAC ADTS、M4A/MP4 `ftyp`、Ogg/Opus、FLAC、WebM/Matroska、AIFF），扩展名与 `Content-Type` 只做白名单检查；改了扩展名的非音频内容返回 400 `invalid_audio_file`，不产生上游请求。文件上限 25 MiB，且不超过当前入站体积上限换算成 base64 后可容纳的大小（默认 32 MiB 入站上限下约 24 MiB），超限返回 413 `file_too_large`。
+- **结果过滤**：丢弃 `thought` 分片；无正文返回 502 `transcription_empty`；不足 320 字符且含“请提供音频”类话术的回复视为模型未读到音频，返回 502 `transcription_refused`。
+- **时间轴**：Gemini 不返回分段时间。`verbose_json` / `srt` / `vtt` 只给一个从 0 开始的分段；WAV、FLAC 由文件头算出精确时长作为结束时间，其他容器 `duration` / `end` 为 `null`，字幕结束时间写 `99:59:59`。
+- **不可用时**：Gemini 与 API 数据面平台都关闭时返回 503 `transcription_backend_disabled`，不回落 Node。
+- **通道限制**：当前 CRAGGemini 只接受图片 `inlineData`，选到 CRAGGemini 槽位的转录会收到上游 400；Google AI Plan 与 Gemini API Key 直连通道可正常处理音频。
+
+### Codex 文件上传 `/v1/files`
+
+仅 Rust 网关提供（需启用 Codex 数据面平台，且 `kin-codex-kernel` 以共享模式运行并在 `/internal/v1/describe` 声明 `files_upload` 能力；独占内核和远端槽位无法证明文件属于哪个登录，不接受上传。没有可用槽位时返回 `501 codex_kernel_capability_unsupported`，内核不可达返回 `503 codex_kernel_unavailable`）。
+
+- **鉴权与载荷**：先校验 API Key、分组权限（`openai`/`all`）、额度/RPM 与并发，再读取请求体。支持 `multipart/form-data`（`file` 必填，可选 `purpose`/`use_case`）、`application/json`（`file_name` + `content_base64`；自动剥离入站伪造的 `account`/`env_generation`/`binding_generation`）及原始二进制（需携带 `x-kin-file-name`，可选 `x-kin-use-case`）。
+- **租户隔离与同账号钉选**：上传成功后登记 `file_id -> (api_key_id, node_key/account_ref)`。后续 `/v1/responses`、`/v1/chat/completions` 或 Responses WebSocket 携带 `input_audio`/`input_image`/`input_file`/`file` 的 `file_id`（含 `sediment://` 前缀）命中登记表时：
+  - 若发起方 `api_key_id` 与上传方不一致，调度前直接返回 `403 file_access_denied`（零上游请求）；
+  - 若为同一 Key，调度自动将候选范围收窄回原上传 Codex 账号（不绕过池、租户或模型策略），保证 OpenAI `file_id` 回到上传时的同一账号；同一请求混用分属不同账号的已登记 `file_id` 返回 `400 conflicting_file_accounts`；
+  - 登记同时记录上游账号与内核的 `binding_generation`。槽位换绑其他登录（包括同一工作区的另一个用户）后，再引用旧文件返回 `404 file_unavailable`，不会发给新账号；同一账号刷新登录不受影响；
+  - 未登记的 `file_id`（在别处上传、登记已过期，或未配置 Redis 时网关重启过）不会发给 Codex 账号，返回 `404 file_unavailable`，需要重新上传。多个 Key 可能共用同一上游账号，放行就可能读到别人的文件。请求最终由 API 直连通道处理时不受此限制，`file_id` 原样转发；
+  - 以上检查针对实际发往 Codex 的内容，`/v1/messages`、`/v1/images/edits` 等入口引用的文件同样适用。
+
+- **归属登记的存放与生命周期**：配置了状态 Redis（`REDIS_STATE_URL`，未单独配置时用 `REDIS_URL`）时，登记写入 Redis，网关重启和多实例共享；未配置 Redis 时退回进程内有界表。有效期 24 小时，上传者每次命中都重新计时，到期自动删除，不写 PostgreSQL。Redis 已配置但不可用时返回 `503 file_registry_unavailable`，不猜测归属。登记过期后不再固定账号，需要重新上传。
+
+### Codex 视频直传与理解 `/v1/openai/backend-api/*`
+
+仅 Rust 网关提供（需启用 Codex 数据面平台，且 `kin-codex-kernel` 以共享模式运行并声明 `video_files_v1` / `video_mcp_v1`，即 0.5.23 及以上；缺失返回 `501 codex_kernel_capability_unsupported`）。视频由客户端直接传到上游签名地址，不经过网关，网关也不保存视频或签名地址。
+
+| 步骤 | 请求 | 说明 |
+|------|------|------|
+| 1 | `POST /v1/openai/backend-api/files` | 正文 `{"file_name","file_size","use_case":"codex"}`，可选 `codex_model`、`codex_thread_id`；返回 `file_id`、`upload_url`、`upload_headers` |
+| 2 | `PUT <upload_url>` | 客户端带上 `upload_headers` 直接上传，不经过网关 |
+| 3 | `POST /v1/openai/backend-api/files/:file_id/uploaded` | 返回 `status`（`retry` 时稍后再确认）和 `download_url` |
+| 4 | `POST /v1/openai/backend-api/ps/mcp` | JSON-RPC：`initialize`、`tools/list`、`tools/call`，另在本地应答 `ping` 与 `notifications/initialized` |
+
+- **工具**：仅开放 `video_understanding.get_metadata`（`path.file_id` + `path.download_url`）与 `video_understanding.video_view`（`source_ref: "sediment://<file_id>"`）。请求正文上限 128 KiB，工具结果上限取决于内核：0.5.25 起为 64 MiB，0.5.23 / 0.5.24 为 8 MiB；超限返回 502，不返回截断内容。
+- **归属**：创建时登记 API Key、槽位、上游账号和内核的 `binding_generation`，确认成功后再记下 `download_url` 的 SHA-256。确认和调用只允许原 Key，并固定回原账号；文件不存在、已过期、属于其他 Key、槽位已换绑其他账号、尚未确认或 `download_url` 不符时，一律返回 `404 video_file_unavailable`，不发往上游。存放与有效期同上。
+- **账号权限**：不少账号没有视频权限。创建阶段会换账号重试；除上游 401 按账号登录失效处理外，视频失败对账号健康没有影响：不冷却账号，也不清除已有的失败记录。上游拒绝返回 `video_request_failed`，保留状态码（上游 401 转为 502，避免误认为是调用方的 Key 失效），不透出上游正文。
+- 暂不写用量日志，也不计费。
+
+### Codex Realtime 语音 `/v1/realtime/*`
+
+仅 Rust 网关提供（需启用 Codex 数据面平台，且 `kin-codex-kernel` 声明 `realtime_calls` 能力；缺失返回 `501 codex_kernel_capability_unsupported`）。
+
+- **建链 `POST /v1/realtime/calls`（别名 `/realtime/calls`）**：先鉴权/配额/并发再读体，透传 `application/json`、`application/sdp`、`text/plain`（SDP 文本）或 `multipart/form-data` 及查询参数（如 `?intent=quicksilver&architecture=avas`）至内核；成功后从 `x-kin-realtime-call-id` / `Location` 解析 `call_id`，以 1 小时有界 TTL 登记 `call_id -> (api_key_id, node_id/account_ref, env_generation, binding_generation)`。
+- **Sideband `GET /v1/realtime?call_id=…` 与 `GET /v1/realtime/calls/:call_id`（WebSocket Upgrade）**：普通 HTTP GET 返回 `426 websocket_upgrade_required`。升级前先鉴权并强制比对 `call_id` 归属（未知返回 `404 realtime_call_not_found`，跨 Key 返回 `403 realtime_call_forbidden`），再按登记的账号与 `binding_generation` 精准路由至原内核实例，经 UDS HTTP/1.1 WebSocket 双向透传所有帧；上游 404/410 立即清理登记，断连释放并发与连接句柄。支持 `?style=realtime_query|realtime_calls|live`。
+- **挂断 `POST /v1/realtime/calls/:call_id/hangup`（别名 `/realtime/calls/:call_id/hangup`）**：先鉴权并强制比对 `call_id` 归属（跨 Key 返回 `403 realtime_call_forbidden`），精准路由至原内核账号；上游 2xx/404/410 立即清理登记。
+
 ### Anthropic 工具续接
 
-`/v1/messages` 返回的 `tool_use` 是下一轮工具历史的依据。同一认证主体、入站会话和模型下，网关在完整响应后短期保留公开的工具块（含 `id`、`name`、解析后的 `input`、`caller` 和扩展字段）。客户端应优先原样回传。命中记录时，网关用原块还原历史，不改工具结果正文或 `is_error`。
+`/v1/messages` 返回的 `tool_use` 是下一轮工具历史的依据。同一认证主体、入站会话和模型下，网关在完整响应后短期保留公开的工具块（含 `id`、`name`、解析后的 `input`、`caller` 和扩展字段）。客户端应优先原样回传。命中记录时，网关用原块还原历史，不改工具结果正文或 `is_error`。当调用 ID 和工具名均匹配 Bash 调用时，保留客户端回传的字符串 `input.command`，使父会话与新 fork 转发相同的历史命令。
 
 即使调用 ID 未变，紧接的 user 消息也必须用 `tool_result.tool_use_id` 唯一回答整组调用。缺少、重复或引用其他调用的结果时，该组历史保持原样；并行结果可以按不同顺序返回。
 
@@ -91,7 +148,7 @@ OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 
 | 钉槽（仅 master） | 虚拟机测试 loopback |
 | `X-Request-ID` | 原样回写响应头 |
 
-体大小上限由设置 → 配额的「请求体上限」决定（`failover.max_request_mib`，未设置时入口与槽内 kernel 均为 32 MiB）。网关进程天花板是 `KIN_MAX_BODY`（默认 128MB），面板值不能超过它。超限在选号之前返回 `413 body_too_large`；Codex 转发还会按包含 headers/session/request_id 的实际序列化 envelope 检查槽内限额；封装后超限或内核返回的纯文本 413 均报告 `413 body_too_large`。改完保存后，各槽 kernel 在没有请求时重启一次才生效。
+体大小上限由设置 → 共享配置 → 请求体上限决定（`failover.max_request_mib`，未设置时入口与槽内 kernel 均为 32 MiB；Claude 与 GPT 共用该值，Gemini 走宿主限制）。网关进程天花板是 `KIN_MAX_BODY`（默认 128MB），面板值不能超过它。超限在选号之前返回 `413 body_too_large`；Codex 转发还会按包含 headers/session/request_id 的实际序列化 envelope 检查槽内限额；封装后超限或内核返回的纯文本 413 均报告 `413 body_too_large`。改完保存后，各槽 kernel 在没有请求时重启一次才生效。
 
 ## Messages
 
@@ -119,7 +176,7 @@ curl -sS http://127.0.0.1:8787/v1/messages \
 
 支持的 Messages 字段原样进入清洗层：`system`、`tools`、`tool_choice`、`thinking`、`output_config`、`metadata`、`stop_sequences`、图片块、`cache_control`。非法 `role` 会洗掉。OpenAI 形态 tools 出现在本口时先转成 Anthropic tools，但仍判非官方。
 
-native cli-hop 开启官方家族透传时，调用方 `cache_control` 的位置、显式 TTL 与缺失 TTL 保留。超过四个 breakpoint、thinking 上打点、非法 TTL，或 `5m`（含缺失 TTL）之后出现 `1h`，返回 `400 invalid_cache_control`，不静默裁剪或降级、不执行上游。非透传仍按协议重写规则生成自产点；kernel 不再替前置层修复 TTL 顺序。
+native cli-hop 开启官方家族透传时，合法的调用方 `cache_control` 位置、显式 TTL 与缺失 TTL 保留。若入站存在超过四个 breakpoint、thinking 上打点、嵌套 `tool_result.content` 断点、非法 TTL，或 `5m`（含缺失 TTL）之后出现 `1h`，前置层会自动纠错（剥离非法点、收敛至 4 个以内并保持 `1h → 5m` 单调顺序）而不是直接拒单；若 CRAG 内核在调度前仍返回 `CRAG_CACHE_CONTROL`，网关会剥离调用方缓存点并同账号单次重试，由内核按会话 TTL 重打干净断点。非透传仍按协议重写规则补齐并生成自产点。
 
 ### Claude VM / CRAG 的 `service_tier` 能力边界
 
@@ -207,14 +264,18 @@ Codex 首事件等待使用 `KIN_UPSTREAM_TIMEOUT`（默认 600 秒），收到�
 curl -sS http://127.0.0.1:8787/v1/models -H "Authorization: Bearer $KEY"
 ```
 
-读面板持久化的 `model_policy`，**不** hop 槽位 `/v1/models`。列表按密钥 `group_type` 过滤：`openai` 只列 GPT，`anthropic` 只列 Claude，`all` 与 master 两者都列。`POST /admin/models/refresh` 仍回完整目录。未入库的 id → `400`，请求被拒，不上游。别名如 `claude-haiku-4-5` 可解析到带日期的目录项。出站 `model` 去掉 `[1m]` 后缀。
+读面板持久化的 `model_policy`（`openai` / `anthropic` / `google`），**不** hop 槽位 `/v1/models`。列表按密钥 `group_type` 与绑定号池过滤：`openai` 只列 GPT，`anthropic` 只列 Claude，`all` 与 master 列已启用的 Claude、GPT 与 Google Gemini，Gemini 密钥列已启用的 Gemini。`POST /admin/models/refresh` 仍回完整目录。未入库的 id → `400`，请求被拒，不上游。别名如 `claude-haiku-4-5` 可解析到带日期的目录项。出站 `model` 去掉 `[1m]` 后缀。
+
+- **能力与思考字段对齐（`/v1/models`）**：Anthropic 与 Google 模型条目除 `id`、`object`、`type: "model"`、`display_name`、`owned_by` 外，公开 `max_input_tokens`、`max_tokens` 以及 `capabilities`（含 `supported_efforts`、`min_effort`、`thinking: { supported, types: { adaptive, enabled } }`、`effort: { supported, minimal?, low, medium, high, xhigh, max }`）。
+- **Google Gemini 基础模型抽象**：对外目录将 Google Gemini 统一抽象为基础模型 ID（剥离 `-(minimal|low|medium|high|xhigh)` 分档后缀）；可思考模型默认思考等级为 `medium`（无 `medium` 档时取模型支持的最低档，档位为空时回落 `medium`），图像等非思考模型公开 `thinking.supported: false` / `effort.supported: false`。调用方直接传基础模型 ID，并可通过 `thinkingLevel` / `reasoning_effort` / `output_config.effort` 指定思考等级（兼容旧分档别名，调度前自动还原到基础模型与对应档位）。
+- **`/v1beta/models`**：`GET /v1beta/models` 与 `GET /v1beta/models/:model` 按 Google 原生模型条目形状返回（`name: "models/<id>"`、`baseModelId`、`displayName`、`supportedGenerationMethods` 等），沿用相同密钥/号池与策略过滤规则。
 
 ## count_tokens / usage
 
-`POST /v1/messages/count_tokens` 受 `routing.compatibility.count_tokens` 控制，**默认关时返回 404**（面板「设置 → 协议 → 入站准入 → 开放 count_tokens 入口」）。开启后：选当前会用的账户（sticky 仍可调度则用 sticky，否则下一张）。**不写、不拆 sticky。** 按该 VM 凭证分叉：
+`POST /v1/messages/count_tokens`（含 `/messages/count_tokens`）受 `routing.compatibility.count_tokens` 控制，**默认开启**（仅显式设为 `false` 时返回 404；面板「设置 → 协议 → 入站准入 → 开放 count_tokens 入口」）。`routing.compatibility.count_tokens_mode` 固定为 `local`（缺省以及历史 `calibrated` / `passthrough` 等旧值均强制走本地估算，保存配置时自动归一化为 `local`）：
 
-- Setup Token / Console API Key：hop 官方 Token Counting，`{ input_tokens }`
-- 完整 OAuth：不 hop count_tokens，返回与 `GET /v1/usage` 相同的 5H/7D
+- 所有计数入口（Anthropic `/v1/messages/count_tokens`、`/messages/count_tokens` 返回 `{ input_tokens }`；OpenAI `/v1/responses/input_tokens` 返回 `{ object: "response.input_tokens", input_tokens }`；Gemini `:countTokens` 返回 `{ totalTokens }`）均在认证、Key 范围、模型校验、`claude_code_only`、`blocked_clients` 与风控等前置门禁通过后直接本地短路
+- 仅使用本地 CJK 感知与结构化开销算法估算，**不进入调度、不选号、不建连、不绑定 sticky、不消耗 RPM、不计费、不发起真实上游请求**；前置门禁通过且池中无可用 VM/账号时仍返回 200 与零 RPM 消耗
 
 ```bash
 curl -sS http://127.0.0.1:8787/v1/messages/count_tokens \
@@ -400,13 +461,36 @@ curl -sS "http://127.0.0.1:8787/v1/me/usage?limit=20&tz=Asia/Shanghai" -H "Autho
 
 因此，这些设置**不保证上游 5h 计费/额度窗口错开**：官方 usage GET 是否会开启窗口没有得到验证，既有 Fable Messages、真实流量及独立 Messages 健康检查也可能触发新窗口。延迟会让面板/额度恢复信息更晚刷新；需要即时查询时使用手动 `/probe`。当前仅提供 routing/API 配置，不新增面板控件。
 
+### Codex 槽额度冷却的带外复核
+
+Codex 槽撞额度窗口后，调度器会给它一张 `quota_exhausted` 节点罚单，到期时刻取自上游响应宣告的重置时间，可能是几天之后。冷却中的槽不进调度候选，而罚单只在「该槽有一次成功流量」时才被清除，所以账号的额度窗口一旦提前恢复，这张罚单要到宣告的时刻才会解除。
+
+`quota_cooldown_revalidation` 定期复核这类罚单：对 Codex 槽上**尚未到期**的 `quota_exhausted` 罚单，用面板 `POST /api/panel/vms/:id/probe` 同款只读用量查询取一份新样本，**仅当**样本时间晚于罚单、且 5h 与 7d 两个窗口都明确未满（均 `< 100`、状态不是 `limited`）时才解除罚单。查询失败、样本不全或任一窗口仍满则保持原状；其它原因的冷却、永久封禁与 Gemini 环境一律不碰。全程不发送任何推理请求。
+
+`PUT /api/panel/routing` 可设置（沿用面板鉴权；下例即默认值）：
+
+```json
+{
+  "quota_cooldown_revalidation": {
+    "enabled": true,
+    "interval_secs": 600,
+    "min_penalty_age_secs": 1800,
+    "min_remaining_secs": 900,
+    "recheck_backoff_secs": 1800,
+    "max_per_tick": 3
+  }
+}
+```
+
+`interval_secs` 为复核周期（`60`–`3600`）；`min_penalty_age_secs` 让刚开出的罚单先交给调度器自行处理；`min_remaining_secs` 以内即将到期的罚单不再探测；`recheck_backoff_secs` 是一次「窗口仍满」的结论之后等待多久再问；`max_per_tick` 限制每轮探测的槽数（串行执行）。时间类取值范围 `0`–`86400`，`max_per_tick` 为 `1`–`50`。每次判定输出一行 `quota_cooldown_revalidation` 事件日志（`action` 为 `cleared` / `skipped` / `tick`）。
+
 ## 健康
 
 ```bash
 curl -sS http://127.0.0.1:8787/health
 ```
 
-无鉴权。含 `features`、`limitations`、`stats`。能力字面量：`passthrough`、`stream`、`verified-stream`、`protocol-convert`、`go-slot-worker`、`account-pool-failover`、`tools`、`client-workspace`、`account_usage`。`count_tokens` 开关打开时，`features` 多一项 `count_tokens`；启动时写出的 `config/gateway-v2.public.json` 不随运行期开关变化，始终是静态清单。
+无鉴权。含 `features`、`limitations`、`stats`。能力字面量：`passthrough`、`stream`、`verified-stream`、`protocol-convert`、`go-slot-worker`（历史兼容标识，保留给旧版健康检查消费方；当前推理统一走 Rust `cli-hop`，已无 Go 推理路径）、`account-pool-failover`、`tools`、`client-workspace`、`api-direct-kernel`、`account_usage`。`count_tokens` 开关开启（默认开）时，`features` 多一项 `count_tokens`（`/v1/meta` 的 `endpoints` 亦包含 `count_tokens`）；启动时写出的 `config/gateway-v2.public.json` 不随运行期开关变化，始终是静态清单。
 
 ## 错误
 
@@ -428,7 +512,7 @@ curl -sS http://127.0.0.1:8787/health
 |------|-----------|
 | `authentication_error` | 401 |
 | `permission_error` | 403 |
-| `policy_blocked`（拒答守卫） | 400 |
+| `policy_blocked`（拒答守卫 / 硬正则 / 蒸馏默认） | 400 |
 | `invalid_request_error` | 400 |
 | `rate_limit_error` | 429 |
 | `quota_error` | 429 |
@@ -437,7 +521,7 @@ curl -sS http://127.0.0.1:8787/health
 | `upstream_error` | 401/403/502 |
 | `api_error` | 500 |
 
-Claude Code Usage Policy `API Error`（含内核报成 400 的）不换号、不修复重试，客户端收到 400 `policy_blocked` / `refusal_guard`，避免 Claude Code 误提示 `/login` 或按一般 400 做修复重试；并把该 prompt 永久写入拒答缓存；再次相同请求，或用户正文与已缓存正文的估计 Jaccard 达到面板阈值（默认 0.90，可选 0.80/0.85/0.90/0.95），都在 hop 前被拦。上游 HTTP 400/503「Third-party apps now draw from your extra usage」和「no third-party apps allowed」是计费限制（Anthropic 把调用方认成第三方客户端，而该号没有 extra usage），不是拒答：客户端收到 400 `third_party_client`（`invalid_request_error`，`details.upstream_message` 带上游原文，`retryable: false`），不换号、不冷却槽位，不写拒答缓存、不封会话或设备，请求日志归「请求格式」，不计 SLA 失败。`content_policy`、`cyber_policy`、`moderation_blocked` 等内容错误码（含 `upstream_code`）同样入库。协议硬正则，或面板所选的 Jev / Laya / ModernBERT（`/v1/systemone`，`noul ≥ 0.5`）判为 NSFW、蒸馏、破解、破限时返回 403 `policy_blocked`，不 hop，不写入拒答缓存；device 封禁开启时封禁入站 device。模型不可用且 `fail_open` 为 false 时同样 403，文案写明决策模型不可用，不封设备。近似和 device 封禁可在面板关闭。拒答命中在 device 封禁开启时还会永久封禁该入站 device id。400 的原文后追加原因，`details.reason` 为 `device` / `exact` / `similar`。
+Claude Code Usage Policy `API Error`（含内核报成 400 的）不换号、不修复重试，客户端收到 400 `policy_blocked` / `refusal_guard`，避免 Claude Code 误提示 `/login` 或按一般 400 做修复重试；并把该 prompt 永久写入拒答缓存；再次相同请求，或用户正文与已缓存正文的估计 Jaccard 达到面板阈值（默认 0.90，可选 0.80/0.85/0.90/0.95），都在 hop 前被拦。上游 HTTP 400/503「Third-party apps now draw from your extra usage」和「no third-party apps allowed」是计费限制（Anthropic 把调用方认成第三方客户端，而该号没有 extra usage），不是拒答：客户端收到 400 `third_party_client`（`invalid_request_error`，`details.upstream_message` 带上游原文，`retryable: false`），不换号、不冷却槽位、不写拒答缓存、不封设备，但真实上游 400 在开启「封锁拒答会话」时会临时封锁当前会话 10 分钟（`upstream_400:third_party_client`），请求日志归「请求格式」，不计 SLA 失败。`content_policy`、`cyber_policy`、`moderation_blocked` 等内容错误码（含 `upstream_code`）同样入库。协议硬正则命中（含系统提示词改写、禁用工具与内置类别正则）以及默认蒸馏拦截统一返回 400 `policy_blocked`（`details.retryable: false`，避免 Claude Code 将 403 误判为登录失效；蒸馏仍支持在 `distill-rules.json` 或面板中显式覆盖状态码与文案），不 hop、不写入拒答缓存，仅拒绝本次请求而不封设备或会话（其中 NSFW 类别强制走设备阶梯封禁，思考泄露类蒸馏硬正则仅封锁当前会话 10 分钟）。面板配置的 JEV 决策模型（`/v1/systemone`，默认高分安全、`noul < 0.5` 拦截）命中后不 hop、不写入拒答缓存：临界单次拦截返回 400 `policy_blocked`；设备或会话被封禁（临时或永久）一律返回 400 `refusal_guard`，不带 `Retry-After`、不伪装成 `pool_overloaded`，会话封禁的文案随面板「商业 400 提示」预设；`jev:distill`（仅封会话 10 分钟）首次命中返回蒸馏规则里配置的回复，同会话后续请求返回 `refusal_guard`；模型不可用且 `fail_open` 为 false 时返回 503（`overloaded_error` / `policy_blocked`），文案写明决策模型不可用，不封设备。近似和 device 封禁可在面板关闭。拒答命中在 `device_block_enabled` 开启时按设备封禁阶梯（默认 `[10, 10, 0]`，即第 1 次 10 分钟、第 2 次 10 分钟、第 3 次永久，非递减）封禁该入站设备。管理员把密钥设为中转 Key（`device_id_trust: "untrusted"`，见 `docs/PANEL_API.md` 的「密钥 / 日志」）后，该密钥的请求不带设备身份：不写、不查设备封禁，会话封禁与拒答指纹照常。400 的原文后追加原因，`details.reason` 为 `device` / `exact` / `similar`。
 
 号池结果分开返回，不互相伪装：
 
@@ -452,6 +536,29 @@ Claude Code Usage Policy `API Error`（含内核报成 400 的）不换号、不
 
 客户端断开不计 SLA、不处罚账号。
 
+### Claude 订阅账号的外来会话检查
+
+管理面板 `/console#/settings/pool` →「辅助设置」→「拒绝外来会话」。应用到草稿并保存后生效。建议升级后先观察，再根据请求日志中的「风控与审核裁决」决定是否强制执行。升级时不从旧日志或调度粘性记录推断可信会话，已有会话可能需要新建。
+
+`PUT /api/panel/routing` 示例
+
+```json
+{"pool":{"reject_foreign_session":"observe","foreign_session_retention_days":30}}
+```
+
+| 模式 | 遇到没有本地可信记录的历史会话 |
+|---|---|
+| `off`（默认） | 不检查，也不登记 |
+| `observe` | 放行并标记 `intercept.foreign_session=unknown_history`，本次成功也不登记 |
+| `enforce` | 在投递给 Claude VM 前返回 400 `foreign_session_rejected`，提示使用 `/clear` 或新建会话 |
+
+分组池粘性设置及 `PATCH /api/panel/pools/:id` 的 `reject_foreign_session` 可覆盖全局模式，传 `null` 恢复继承。回落到不同池时，入口池与实际池取较严格的模式。仅检查统一推理路径中实际发给 Claude 订阅 VM 的请求，含兼容协议。API 端点、其他平台和管理员钉选诊断不参与。本功能不限制已登记会话换号，也不改变出站 UUID 重建。
+
+- 出现助手回复、工具调用或结果、思考块、已识别的压缩续聊标记、`previous_response_id` 等即视为携带历史。普通用户文本中的引用无法可靠判断来源。
+- 同一平台用户可跨密钥续聊，无用户归属时按密钥隔离。授权检查照常执行。优先识别入站会话 ID，缺少时使用首轮用户内容、系统提示及工具定义派生摘要。相同开场可能匹配，提示或工具变化可能造成未命中。已验证的 Claude Code 子代理可沿用同一用户已登记的父会话。
+- 观察和强制模式只在无历史的正常首轮成功后登记。流式响应以首个有效业务帧为准。失败请求、辅助调用和本地探测不建立信任。命中后成功续聊会刷新时间。查询失败时观察模式记录 `lookup_failed`，强制模式返回 503 `session_verification_unavailable`。成功后写入失败会记录服务端警告，下一轮可能被拒绝。
+- PostgreSQL 迁移 060 新增 `claude_session_trust`，仅存作用域内的会话摘要与最后成功时间。全局 `foreign_session_retention_days` 支持 7、30、90、180 或 0（默认永久）。查询时判断是否过期，成功写入时分批清理过期记录。关闭功能不会清空已登记记录。
+
 ### 新号隔离窗口
 
 `PUT /api/panel/routing` 可设置 `routing.pool.fresh_account_isolation_ms`（默认 `0` 关闭）。开启后，账号入池 N 毫秒内不承接**已绑定其他 VM 的续入会话**：把另一个账号的完整对话历史重放到一个全新账号，是供应商侧的强风控信号（同一段转写近期出现在不同账号上=换号关联）。这类请求继续等待老号或按常规回落。
@@ -459,6 +566,8 @@ Claude Code Usage Policy `API Error`（含内核报成 400 的）不换号、不
 **判据是会话归属，不是请求尺寸**：用户离开对话数小时后回来、缓存已过期、整段历史冷提交，与开一个全新长会话，都是正常流量、照常落到新号——把「大冷前缀」当信号会误伤这两类合法行为。真正区分正常 resume 与跨号续入的是前缀归属关系，而 sticky 行绑在哪个 VM 正是这一事实的本地记录。
 
 新号调度资格不受影响（不写冷却、不摘调度）。**全新部署豁免**：池内全部账号都在窗口内时（全新池），续入会话没有窗口外的 home 可等待，直接放行保证首日可用。建议新号入池后开启 24–48 小时。
+
+> **M3（v1.5）说明**：切换到 Rust `kin-scheduler` 后，`routing.pool.fresh_account_isolation_ms` 目前仅为配置兼容保留（默认 `0` 关闭），M3 Rust 调度引擎暂不据此执行新号隔离拦截。
 
 ### CLI / kernel 故障与取消
 
@@ -483,11 +592,15 @@ Claude Code Usage Policy `API Error`（含内核报成 400 的）不换号、不
 2. 共享 CLI 60 秒无输出且有在途任务、job 超时或出现关闭 slot：用 `ping` / `pong` 探测，最多 3 次，间隔 10 秒。正常长请求可回答 pong，不按请求总时长判死。
 3. 探活失败、进程退出、stdin 断管 / 写入超过 10 秒、全部 slot 关闭或至少半数关闭且无在途任务：内核只重启 CLI 子进程，10 分钟内最多 3 次，等待 10 / 30 / 60 秒。
 4. 内核不可达或 CLI 恢复已耗尽：Node watchdog 才重启容器，1 小时内最多 3 次，每次先等待 1 / 5 / 15 分钟。
-5. 容器恢复仍失败：停止自动重启，排除该 VM（粘性与诊断 pin 都不能绕过），经配置的通知渠道告警。观察到内核恢复健康后解除故障；运行中的 cc-node/crag 保留原有不重启例外。
+5. 容器恢复仍失败：停止自动重启，排除该 VM（粘性与诊断 pin 都不能绕过），经配置的通知渠道告警。观察到内核恢复健康后解除故障；运行中的 `cli-node` / CRAG（及历史遗留 `cc-node`）保留原有不重启例外。
 
-VM / 节点下线通知由「设置 → 通知」的 `notify.events.vm_down` 控制，默认开启，并遵循通知总开关及各通道开关。通知监控按 `notify.interval_sec`（默认 60 秒）读取调度器使用的节点 SSH 连通状态、watchdog 终止故障及 VM 运行状态；节点失联、内核恢复预算耗尽，或运行中的 VM 变为 stopped/dead/error 时，经已配置的 Telegram、企业微信群机器人、飞书群自定义机器人及邮件通道发送 VM ID、节点 ID 和原因。它不额外发起模型推理探测。
+VM / 节点下线通知由「设置 → 通知」的 `notify.events.vm_down` 控制，默认开启，并遵循通知总开关及各通道开关。通知监控按 `notify.interval_sec`（默认 60 秒）读取调度器使用的节点 SSH 连通状态、watchdog 终止故障及 VM 运行状态；节点失联、内核恢复预算耗尽，或运行中的 VM 变为 stopped/dead/error 时，经已配置的 Telegram、企业微信群机器人、飞书群自定义机器人、钉钉群自定义机器人及邮件通道发送 VM ID、节点 ID 和原因。它不额外发起模型推理探测。
 
-管理员可在「设置 → 通知 → 飞书 / Lark 群自定义机器人」填写完整 HTTPS Webhook，支持飞书 `open.feishu.cn` 和 Lark `open.larksuite.com` 的群机器人 v2 地址。保存和发送时均校验地址。机器人启用签名校验时填写签名密钥。「发送测试」可使用尚未保存的配置发送简版卡片。启用并保存后，群机器人会接收已开启的通知事件，卡片包含颜色、事件详情、用量及健康表格。面板仅显示凭据是否已保存。
+「设置 → 通知 → GPT 单账号上游过载」默认关闭。开启总通知及 `notify.events.account_upstream_error_burst` 后，Rust 网关和 Node 的 Codex 文本转发路径都按账号记录已确认发送至上游并返回过载的尝试；每次检查最近 `notify.thresholds.account_error_window_min` 分钟（默认 5，范围 1–60），次数达到 `notify.thresholds.account_error_threshold`（默认 5，范围 1–10000）即发告警。通知同时显示过载尝试数与涉及的请求数。例如，同一请求在 A 上过载 5 次、切到 B 后成功，只计入 A 的 5 次过载、1 个请求。流式响应在 HTTP 200 之后明确报过载也计入；不统计只有状态码、发送状态未知、额度不足、本地冷却、客户端取消或仅有临时令牌身份的请求。记录从启用后开始，不需要 debug 日志。关闭请求日志时只保留告警所需的最小尝试记录，不记录原始账号或响应正文。
+
+同站点按归属和上游账号归并，同一账号换槽不会把一次事故拆开，槽位换绑新账号也不会继承旧计数。持续达标只通知一次，使用既有通知通道和免打扰策略；窗口降到阈值以下后可再次触发，不发送恢复通知，也不改变调度。
+
+管理员可在「设置 → 通知 → 飞书 / Lark 群自定义机器人」填写完整 HTTPS Webhook，支持飞书 `open.feishu.cn` 和 Lark `open.larksuite.com` 的群机器人 v2 地址；也可在「钉钉群自定义机器人」填写 `oapi.dingtalk.com/robot/send?access_token=...` 的完整 HTTPS Webhook，按需配置加签密钥与 `@所有人`。保存和发送时均校验地址。「发送测试」可使用尚未保存的配置发送测试消息。启用并保存后，群机器人会接收已开启的通知事件，面板仅显示凭据是否已保存。
 
 同一次下线只通知一次，不同 VM 不共享告警冷却；发送失败在后续检查中仅重试失败通道，VM 恢复、删除、进入人工停调或维护状态后取消待发告警。投递状态保存在内存中；控制面重启后重新建立基线，已失联的节点和内核终止故障会重新告警，原已停止的 VM 不补发。此事件独立于按凭证可用性判断的 `account_down`；额度冷却、人工停调、维护及未知运行状态不直接触发下线通知。
 
@@ -536,17 +649,18 @@ stateDiagram-v2
 
 - **realtime（默认）**：第一段业务 SSE 写出后不再换账号。
 - **verified**：收齐 `message_stop` 再给客户端；不完整则继续换号。
-- 席位（预调度）：出站占位的首要身份是 device id / machine id，其次才是 session id。一个 machine（`metadata.user_id.device_id`、`device_id`、`x-kin-device-id`）再来的 session 可在同一调度等级内优先使用原 VM 的空槽。每个 session 在请求进行中独占一个槽；这一轮结束且该 session 没有排在这台 VM 上的后续请求时，槽立刻释放。粘性 TTL 只记住用过的 VM，不占 `session_slots`。没有 device / machine 时，按 session id 占槽；再没有才用 `cache_control: ephemeral` 内容哈希，然后是客户端 IP + 归一化 UA + system + 首轮 user 内容哈希。API key 从不参与。同一 session 的并发请求共用这一个席位。每台 VM 的席位数是 `session_slots`（VM 覆盖 → `inference.session_slots`，上限 20）。额度 / 凭证 / 暂停等确定失效，或换 VM 重试，才立刻释放，到新 VM 再占一个槽。开新席位要求余量 `min(limit_5h − u5, limit_7d − u7) ≥ (已占 + 1) × seat_budget_reserve_pct`。排队使用全局 FIFO；等待粘性 VM 的席位可先等 `sticky_wait_timeout_ms`，再转全局等 `fallback_wait_timeout_ms`。超时返回 529。一次性短探测和诊断 pin 不占席位。分配原因：`device-affinity` 是这台 machine 已有的 VM，`sticky` 是这个 session 自己的绑定，`family-affinity` 是父会话所在 VM。
-- 调度等级与 sticky：已有会话绑定优先于调度等级和权重。调整等级或权重不会迁移已入座的请求、有效绑定的后续轮次，或正在原 VM 等待席位的续轮。新会话和原 VM 不再可用、粘性到期或粘性等待结束后的换槽，仍按调度等级选择。处于配额退水期的 VM 保留已经占用的席位，但不为同一会话跨等级优先重开席位。新会话的设备和父会话亲和仍在同级内比较。释放会话席位不等于解绑；`routing.pool.session_affinity_first` 仅控制槽忙实际换 VM 后，是否随本轮请求迁移绑定。
-- 5h/7d 闸（`routing.quota`）：用量进入闸线下 `critical_band`（默认 5 个百分点）起为「临近闸线」，一直到闸线上 `gate_overshoot`（默认 5 个百分点）。这一段里已入座的 device 留在原 VM：同账号一次只跑一个请求（额度读数滞后于在飞请求），第二个并发在原 VM 排队，不换 VM；同一调度等级内，新 device 优先开到其他正常 VM，用量已过闸线时不再开新席位。用量达到闸线 + `gate_overshoot` 才让出席位换 VM；上游 rejected / 100% / 429 冷却始终立即换。
-- 重试预算：每个 VM 每请求最多 3 次实际执行；准入竞争失败不算一次执行。`failover.max_total_attempts` / `max_account_switches` 用完后只再尝试本请求还没试过的 VM，直到 `total_retry_deadline_ms`。
+- 席位（预调度）：出站占位的首要身份是 device id / machine id，其次才是 session id。一个 machine（`metadata.user_id.device_id`、`device_id`、`x-kin-device-id`）再来的 session 可在同一调度等级内优先使用原 VM 的空槽。每个 session 在请求进行中独占一个槽；这一轮结束且该 session 没有排在这台 VM 上的后续请求时，槽立刻释放。粘性 TTL 只记住用过的 VM，不占 `session_slots`。没有 device / machine 时，按 session id 占槽；再没有才用 `cache_control: ephemeral` 内容哈希，然后是客户端 IP + 归一化 UA + system + 首轮 user 内容哈希。API key 从不参与。同一 session 的并发请求共用这一个席位。每台 VM 的席位数是 `session_slots`（VM 覆盖 → `inference.session_slots`，上限 20）。额度 / 凭证 / 暂停等确定失效，或换 VM 重试，才立刻释放，到新 VM 再占一个槽。排队使用全局 FIFO，最多等 `fallback_wait_timeout_ms`；家 VM 忙时立即溢出，没有单独的粘性等待。超时返回 529。一次性短探测和诊断 pin 不占席位。分配原因：`device-affinity` 是这台 machine 已有的 VM，`sticky` 是这个 session 自己的绑定，`family-affinity` 是父会话所在 VM。
+- 调度等级与 sticky：已有会话绑定优先于调度等级和权重。调整等级或权重不会迁移已入座的请求、有效绑定的后续轮次，或正在原 VM 等待席位的续轮。新会话和原 VM 不再可用、粘性到期或粘性等待结束后的换槽，仍按调度等级选择。处于配额退水期的 VM 保留已经占用的席位，但不为同一会话跨等级优先重开席位。新会话的设备和父会话亲和仍在同级内比较。释放会话席位不等于解绑；原 VM 因其他请求占满而临时溢出时，新 VM 只是 stand-in，提交后仍保留原绑定，原 VM 空闲后会话回到原 VM。`routing.pool.session_affinity_first` 控制未走临时繁忙借 pin 路径的其他 `stood_in` 溢出，在其他 VM 成功提交后是否迁移绑定。
+- 5h/7d 闸（`routing.quota`）：用量进入闸线下 `critical_band`（默认 5 个百分点）起为「临近闸线」，一直到闸线上 `gate_overshoot`（默认 5 个百分点）。这一段里已入座的 device 留在原 VM，此区不额外限制同账号的并发请求；同一调度等级内，新 device 优先开到其他正常 VM，用量已过闸线时不再开新席位。用量达到闸线 + `gate_overshoot` 才让出席位换 VM；上游 rejected / 100% / 429 冷却始终立即换。
+- Claude 号池重试预算：每个 VM 每请求最多 3 次实际执行；准入竞争失败不算一次执行。Web 设置的 `failover.max_accounts_per_request` 严格限制单请求账号总数（含首号，`1–3`，默认 `3`），`max_account_switches` 严格限制切号次数；达到任一上限就不再尝试新账号，返回最后一次错误。`max_total_attempts` 限制同号重试，整个请求仍受 `total_retry_deadline_ms` 限制。上游 400 `refusal_guard` 直接终止，不修复重试、不切号。
 - 流空闲上限：上游流连续无事件超过 `failover.stream_idle_timeout_ms`（默认 180 秒，面板「重试与切号」可调，30 秒–60 分钟）即判超时。网关、槽内 kernel 的流空闲上限和 job 看门狗（kernel 读的是不带前缀的环境变量 `JOB_IDLE_SECS`，由 kernel 启动脚本从 `kernel.json` 读取并导出；`KIN_JOB_IDLE_SECS` 不生效）共用这个值。保存后立即热写入各槽 `kernel.json`；job 看门狗只在 kernel 启动时读取，所以值变化后各运行中的 Claude 槽会在没有任务时自动重启 kernel（有任务则等它结束，另每 15 秒复查一次）。不带 `eager_input_streaming` 时，上游会把大工具入参（如长 `Write` 内容）整段缓冲，期间可能静默数分钟。未配置时用环境变量 `KIN_STREAM_IDLE_TIMEOUT`。
-- 排队保活（仅 Claude `stream: true`）：选席、同会话串行、失败重试都发生在上游尝试开始之前，这段时间原先不下发任何字节。Cloudflare 约 100 秒收不到响应会回 524。`failover.queue_keepalive_delay_ms`（默认 60 秒，上限 90 秒，也可用 `KIN_QUEUE_KEEPALIVE_DELAY`）过后开始写 SSE `event: ping`，间隔与 `stream_keepalive_ms` 相同，并一直持续到首个内容事件。延迟之内失败仍是 HTTP 429/529/503。一旦写出 ping，状态码不能再改，后续失败改为 SSE `event: error`（例如 `overloaded_error`）。同会话排队另有 `failover.session_queue_timeout_ms`（默认 15 分钟；`0` 表示不限制），超时按 529 `overloaded_error` 返回，不会和仍在跑的上一轮并发。Codex / OpenAI 路径不变。
+- 排队保活（仅 Claude `stream: true`）：选席、同会话串行、失败重试都发生在上游尝试开始之前，这段时间原先不下发任何字节。Cloudflare 约 100 秒收不到响应会回 524。`failover.queue_keepalive_delay_ms`（默认 60 秒，上限 90 秒，也可用 `KIN_QUEUE_KEEPALIVE_DELAY`）过后开始写 SSE `event: ping`，间隔与 `stream_keepalive_ms` 相同，并一直持续到首个内容事件。延迟之内失败仍是 HTTP 429/529/503。一旦写出 ping，状态码不能再改，后续失败改为 SSE `event: error`（例如 `overloaded_error`）。同会话排队另有号池级 `session_queue_timeout_ms`（号池中心配置，默认 60 秒），超时按 529 `overloaded_error` 返回，不会和仍在跑的上一轮并发。Codex / OpenAI 路径不变。
+- 流内保活帧：流开始后上游静默时定期下发保活（Node 使用 `failover.stream_keepalive_ms`，Rust 数据面沿用 15 秒间隔）。OpenAI 协议默认是 SSE 注释 `: keepalive`；Responses 协议上的 Codex（User-Agent 以 originator 开头，如 `codex_cli_rs/`、`codex-tui/`、`codex_exec/`、`codex_vscode/`、`codex_chatgpt_desktop/`、`Codex Desktop/`）改为收到不带 `response` 负载的 `response.in_progress` 事件：HTTP SSE 使用 `event:` / `data:` 帧，WebSocket 使用 JSON 事件；Rust 编码器沿用同一事件序号递增，并在终止后停止保活。Codex 的 `stream_idle_timeout_ms`（默认 300 秒）只认 SSE 事件，注释不会重置它：上游长时间静默（例如模型一次生成很大的工具参数）时，即使注释保活一直在发，Codex 也会判定空闲、断开并整轮重试。Codex 解析并忽略 `response.in_progress`，只用它重置空闲计时。
 - 工具参数流式下发：`failover.eager_tool_streaming`（默认开，面板「重试与切号」开关；显式 `false` 关闭）。开启后给所有自定义工具加 `eager_input_streaming: true`（服务端工具不动），上游边生成边下发大参数，不再长时间静默。这与官方 Claude Code 开启细粒度工具流式时的形态一致：官方只在直连官方 base URL 且服务端开关 `tengu_fgts` 打开，或设置 `CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING=1` 时给全部工具加这个字段，所以经中转的客户端默认不带。客户端自己带了这个布尔值时以客户端为准。参数在 `max_tokens` 截断时可能是不完整的 JSON。OpenAI chat/responses 入口的 function 工具在转成 Anthropic 后同样加这个字段。
 - 默认情况下, 带显式 `parent_session_id` / `root_session_id` 的子请求按父会话亲和选 VM, 每个子会话单独占席.
 - 家族模式下, 带 `x-claude-code-agent-id` 的请求沿用派生子会话 ID 时的根. 优先读 `metadata.user_id.session_id`, 其次是会话头 (如 `x-session-id`) 和请求体会话键 (如 `conversation_id`). 其他请求可用 `metadata.root_session_id` 或 `x-kin-root-session` 显式声明根. 仅有 `parent_session_id` 或 `x-kin-parent-session` 的请求按普通主会话占席. Agent summary 带 agent-id 时按同一顺序读根, 否则取 metadata 中的会话 ID. 已验证的摘要计入 m, 保留独立执行身份和空 `stickyKey`.
 - 开启家族模式的 VM 授予普通主会话席位时, 调度器同步在其 ownerScope 内登记根 VM. 登记有效期沿用 sticky TTL. 获准后即使客户端在取走前取消, 也只归还本次预约, 根登记本身不占容量. 子代理和 fallback 均不刷新登记. 热开启前尚未登记的根, 以及控制面重启后清空的根, 均在主会话下一次获准时登记. 此前到达的子代理按普通会话调度.
-- 子代理只在根 VM 重新占席或等待执行. 根迁移时, 旧 VM 仍在执行的子代理计入同一个 m. 等待根席位、m 和执行并发共用 `sticky_wait_timeout_ms`. 等 m 超时返回 529 `pool_overloaded`, 带 `Retry-After` 和 `error.details.reason="subagent_limit"`. 同一子会话的后续请求先走原有 `sessionTails` 串行队列, 进入家族调度时才排 FIFO 并开始粘性等待计时. 根 VM 失去资格或在提交响应前遇到需要换号的错误时, 子代理按普通会话重新选席, 记为 `subagent-fallback`.
+- 子代理只在根 VM 重新占席或等待执行. 根迁移时, 旧 VM 仍在执行的子代理计入同一个 m. 等 m 超时返回 529 `pool_overloaded`, 带 `Retry-After` 和 `error.details.reason="subagent_limit"`. 同一子会话的后续请求先走原有 `sessionTails` 串行队列, 进入家族调度时才排 FIFO. 根 VM 失去资格或在提交响应前遇到需要换号的错误时, 子代理按普通会话重新选席, 记为 `subagent-fallback`.
 - Claude Code 子会话 ID 由根会话 ID 和 `x-claude-code-agent-id` 派生. 每个 agent 单独串行, 可以与父请求并行. 官方入站若带 `x-claude-code-agent-id` 或 `x-claude-code-parent-agent-id`, 出站原样保留该值. 没有则不添加, 也不写入槽位头文件. 非官方入站不转发这两个头.
 - 裸 429（没有 5h/7d 头、没有套餐文案）不按模型名定范围：当前执行单元短暂让位并触发一次 `/usage` 探测，由真实用量决定是否是账号额度。上游文本点名模型的才按模型冷却，每分钟限流按 RPM 短冷却。
 

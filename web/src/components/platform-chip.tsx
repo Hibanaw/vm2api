@@ -1,16 +1,14 @@
 import type { Vm } from '@/types/panel-vm'
-import {
-  type CredEndpoint,
-  credEndpointLabel,
-  credEndpointOf,
-} from '@/lib/cred-type'
 import { cn } from '@/lib/utils'
 import {
-  formatSlotEmail,
+  isAutoSlotName,
   kindFromModel,
   platformLabelOf,
   slotAccountLabel,
+  slotCodeOf,
+  slotCustomName,
   slotRawEmail,
+  slotUnboundLabel,
   type VmKind,
   vmKindOf,
 } from '@/lib/vm-kind'
@@ -44,7 +42,7 @@ export function PlatformChip({
   )
 }
 
-/** `[Claude|GPT|Gemini] 邮箱`。`compact` 给卡片 / 表格：字号下调并缩短本地段。 */
+/** `[Claude|GPT|Gemini] [编号] 邮箱`。优先展示完整邮箱（CSS truncate，不做破坏性截断）。 */
 export function SlotIdentity({
   vm,
   vmId,
@@ -53,6 +51,7 @@ export function SlotIdentity({
   protocol,
   emptyLabel,
   compact = false,
+  showSlotCode = false,
   className,
 }: {
   vm?: Vm
@@ -62,28 +61,40 @@ export function SlotIdentity({
   protocol?: string | null
   emptyLabel?: string
   compact?: boolean
+  showSlotCode?: boolean
   className?: string
 }) {
   const kind: VmKind | 'gemini' = vm?.gemini
     ? 'gemini'
     : vm
       ? vmKindOf(vm)
-      : kindFromModel(model, protocol)
+      : String(vmId || '').startsWith('gemini:')
+        ? 'gemini'
+        : kindFromModel(model, protocol)
   const rawEmail = slotRawEmail(vm, email)
-  const full = slotAccountLabel(vm, {
-    email: rawEmail || email,
-    vmId,
-    emptyLabel,
-  })
-  const name = String(vm?.name || '').trim()
-  const shown = rawEmail ? formatSlotEmail(rawEmail) : name || full
-  const tip = rawEmail
-    ? name && name !== rawEmail
-      ? `${name} · ${rawEmail}`
-      : rawEmail
-    : name && full !== name
-      ? `${name} · ${full}`
-      : undefined
+  const code = slotCodeOf(vm)
+  const customName = slotCustomName(vm, email)
+  const nonAutoId = vm && !code && vm.id && !isAutoSlotName(vm.id) ? vm.id : ''
+  const shown =
+    rawEmail ||
+    customName ||
+    nonAutoId ||
+    (vm
+      ? slotUnboundLabel(vm, emptyLabel)
+      : slotAccountLabel(undefined, {
+          email: rawEmail || email,
+          vmId,
+          emptyLabel,
+        }))
+  const isUnbound = Boolean(vm && !rawEmail && !customName && !nonAutoId)
+  const tipParts = Array.from(
+    new Set(
+      [code, rawEmail, customName, String(vm?.id || vmId || '').trim()].filter(
+        Boolean
+      )
+    )
+  )
+  const tip = tipParts.length > 0 ? tipParts.join(' · ') : undefined
   return (
     <span
       className={cn(
@@ -94,45 +105,22 @@ export function SlotIdentity({
       title={tip}
     >
       <PlatformChip kind={kind} />
-      <span className='min-w-0 flex-1 truncate'>{shown}</span>
-    </span>
-  )
-}
-
-/** Console = Anthropic 陶土橙实心；OAuth = 蓝；API = 白。色值见 theme.css 的 --lane-*。 */
-const LANE_CLASS: Record<CredEndpoint, string> = {
-  console:
-    'border-[color:var(--lane-console-bg)] bg-[color:var(--lane-console-bg)] text-[color:var(--lane-console-fg)]',
-  oauth:
-    'border-[color:var(--tier-pro-border)] bg-[color:var(--tier-pro-badge-bg)] text-[color:var(--tier-pro-fg)]',
-  api: 'border-[color:var(--lane-api-border)] bg-[color:var(--lane-api-bg)] text-[color:var(--lane-api-fg)]',
-  none: 'border-border/70 text-muted-foreground',
-}
-
-/**
- * 集群卡片 / 列表 / 用量队列：Console / OAuth / API 三类。
- * 传 `vm` 按实际认证方案归类；只有 `endpoint` 时（用量行没有槽位）直接用它。
- */
-export function CredLaneChip({
-  vm,
-  endpoint,
-  className,
-}: {
-  vm?: Vm
-  endpoint?: CredEndpoint
-  className?: string
-}) {
-  const lane = endpoint ?? credEndpointOf(vm)
-  if (lane === 'none') return null
-  return (
-    <span
-      className={cn(
-        'inline-flex shrink-0 items-center rounded-[5px] border px-1.5 py-0.5 text-[10px] leading-none font-semibold tracking-[0.03em]',
-        LANE_CLASS[lane],
-        className
-      )}
-    >
-      {credEndpointLabel(lane)}
+      {showSlotCode && code ? (
+        <span
+          data-slot-code={code}
+          className='shrink-0 rounded border border-border/70 bg-muted/60 px-1 py-0.5 font-mono text-[10px] leading-none font-medium text-muted-foreground tabular-nums'
+        >
+          {code}
+        </span>
+      ) : null}
+      <span
+        className={cn(
+          'min-w-0 flex-1 truncate',
+          isUnbound && 'text-muted-foreground'
+        )}
+      >
+        {shown}
+      </span>
     </span>
   )
 }

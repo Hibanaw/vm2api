@@ -1,7 +1,7 @@
 import { cn } from '@/lib/utils'
 
 /**
- * 席位格：一条代理的每个绑定位画成一格，已绑的按代理健康着色。
+ * 槽位格：一条代理的每个可绑槽位画成一格，已绑的按代理健康着色。
  *
  * 数字「3/5」回答多少，格子回答满不满 —— 运维扫一眼列表就能看出哪条还能塞槽位，
  * 不用在脑子里做减法。格子铺满容器宽度：上限 ≤10 一行，≤20 两行，再多格子会
@@ -58,48 +58,6 @@ export function SeatCells({
           style={i < fill ? { backgroundColor: color } : undefined}
         />
       ))}
-    </span>
-  )
-}
-
-/**
- * 大号计数：已绑数突出，上限退后。已绑超过上限（调低上限后网关不踢已绑槽位）
- * 走警告色，不截断。
- */
-export function SeatCount({
-  used,
-  limit,
-  className,
-}: {
-  used: number
-  limit: number
-  className?: string
-}) {
-  const over = used > limit
-  const full = used >= limit
-  return (
-    <span
-      className={cn(
-        'inline-flex items-baseline gap-px leading-none tabular-nums',
-        className
-      )}
-    >
-      <span
-        className={cn(
-          'text-xl font-[620] tracking-[-0.03em]',
-          over
-            ? 'text-[color:var(--status-warn)]'
-            : used === 0 && 'text-muted-foreground'
-        )}
-      >
-        {used}
-      </span>
-      <span className='text-xs text-muted-foreground'>/{limit}</span>
-      {full ? (
-        <span className='ms-1 text-[10px] font-medium text-muted-foreground'>
-          {over ? '超出' : '满'}
-        </span>
-      ) : null}
     </span>
   )
 }

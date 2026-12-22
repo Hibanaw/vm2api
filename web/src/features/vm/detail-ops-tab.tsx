@@ -1,7 +1,11 @@
-import { useState } from 'react'
+import { lazy, Suspense, useState } from 'react'
 import type { Vm, VmKernelSnapshot, VmProxySnap } from '@/types/panel-vm'
-import { type CredType, credTypeLabel } from '@/lib/cred-type'
-import { isCodexVm } from '@/lib/vm-kind'
+import {
+  isCodexVm,
+  isHostRuntimeVm,
+  isLegacyContainerCodexVm,
+  isRemoteVm,
+} from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import {
@@ -14,32 +18,33 @@ import {
 } from '@/components/ui/dialog'
 import { Separator } from '@/components/ui/separator'
 import { TabsContent } from '@/components/ui/tabs'
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from '@/components/ui/tooltip'
 import { ChoiceTiles } from '@/components/choice-tiles'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { isActiveVmPointer } from '@/features/vm/active-vm'
 import { Field } from '@/features/vm/detail-section-primitives'
-import { VmEngineEditor } from '@/features/vm/engine-editor'
 import { VmEnvironmentCard } from '@/features/vm/environment-card'
 import { NodeChip } from '@/features/vm/node-chip'
 import { VmPhysicalFeaturesCard } from '@/features/vm/physical-features-card'
-import { isRemoteVm, REMOTE_UNSUPPORTED_TEXT } from '@/features/vm/placement'
+import { RuntimeChip } from '@/features/vm/runtime-chip'
 import { VmOwnerAdminCard } from '@/features/vm/vm-owner-admin-card'
 import { VmShellCard } from '@/features/vm/vm-shell-card'
+
+const VmEngineEditor = lazy(() =>
+  import('./engine-editor').then((m) => ({ default: m.VmEngineEditor }))
+)
 
 export function KernelRepairChoices({
   remote,
   kernelMode,
   setKernelMode,
+  busy = false,
   onCancel,
   onConfirm,
 }: {
   remote: boolean
   kernelMode: 'keep' | 'traits'
   setKernelMode: (mode: 'keep' | 'traits') => void
+  busy?: boolean
   onCancel: () => void
   onConfirm: (mode: 'keep' | 'traits') => void
 }) {
@@ -62,7 +67,7 @@ export function KernelRepairChoices({
               value: 'keep',
               title: '保留原数据重建',
               detail:
-                '留下凭证、指纹和统计，只换 kernel、cli-node 与 Go 遥测。',
+                '留下凭证、指纹和统计，只换 kernel、cli-node 与 kin-worker / kin-egress。',
             },
             {
               value: 'traits',
@@ -73,13 +78,17 @@ export function KernelRepairChoices({
         />
       )}
       <DialogFooter>
-        <Button variant='outline' onClick={onCancel}>
+        <Button variant='outline' disabled={busy} onClick={onCancel}>
           取消
         </Button>
         <Button
           variant={
-            !remote && kernelMode === 'traits' ? 'destructive' : 'default'
+            !remote && kernelMode === 'traits'
+              ? 'destructive-outline'
+              : 'default'
           }
+          disabled={busy}
+          loading={busy && (remote || kernelMode === 'keep')}
           onClick={() => onConfirm(remote ? 'keep' : kernelMode)}
         >
           {remote
@@ -97,12 +106,8 @@ type VmOpsTabProps = {
   vm: Vm
   kernel?: VmKernelSnapshot | null
   proxy: VmProxySnap
-  officialCc: boolean
-  credType: CredType
-  canRefresh: boolean
-  refreshBlocked: string
   savingTimezone: boolean
-  onAction: (path: string, body?: unknown) => void
+  onAction: (path: string, body?: unknown) => Promise<boolean> | void
   /** 该路径的操作正在进行。 */
   busy: (path: string) => boolean
   /** 终端快捷指令执行后刷新详情。 */
@@ -116,13 +121,11 @@ type VmOpsTabProps = {
 export function VmOpsTab(props: VmOpsTabProps) {
   const [kernelOpen, setKernelOpen] = useState(false)
   const [kernelMode, setKernelMode] = useState<'keep' | 'traits'>('keep')
+  const [confirmKernelTraits, setConfirmKernelTraits] = useState(false)
+  const [migrateOpen, setMigrateOpen] = useState(false)
   const {
     vm,
     proxy,
-    officialCc,
-    credType,
-    canRefresh,
-    refreshBlocked,
     savingTimezone,
     onAction,
     busy,
@@ -134,55 +137,123 @@ export function VmOpsTab(props: VmOpsTabProps) {
   } = props
 
   const gpt = isCodexVm(vm)
+  const hostRuntime = isHostRuntimeVm(vm)
+  const legacyContainerCodex = isLegacyContainerCodexVm(vm)
   const remote = isRemoteVm(vm)
+  const migrating = busy('/migrate-host')
+  const repairingKernel = busy('/wrap-cli/repair')
+  const stopIfBusy = (e: Event) => {
+    if (repairingKernel) e.preventDefault()
+  }
+  const runThen = (p: Promise<boolean> | void, onOk: () => void) =>
+    void Promise.resolve(p).then((ok) => ok !== false && onOk())
+  const runKernelRepair = (mode: 'keep' | 'traits') =>
+    runThen(onAction('/wrap-cli/repair', { mode }), () => {
+      setConfirmKernelTraits(false)
+      setKernelOpen(false)
+    })
   return (
     <TabsContent value='ops' className='space-y-3 pt-4'>
       <VmOwnerAdminCard vm={vm} />
       {!gpt ? (
-        <VmEngineEditor id={vm.id} vm={vm} kernel={props.kernel} />
+        <Suspense fallback={<p role='status'>正在加载推理引擎设置…</p>}>
+          <VmEngineEditor id={vm.id} vm={vm} kernel={props.kernel} />
+        </Suspense>
       ) : null}
-      <Card>
-        <CardHeader className='pb-2'>
-          <CardTitle className='text-sm'>容器</CardTitle>
-        </CardHeader>
-        <CardContent className='divide-y pt-0'>
-          <Field label='服务器'>
-            <NodeChip nodeId={vm.node_id} className='text-[11px]' />
-          </Field>
-          <Field label='容器'>
-            <span className='font-mono text-xs'>
-              {String(
-                (vm.runtime as Record<string, unknown> | undefined)
-                  ?.container ||
-                  vm.container ||
-                  '—'
-              )}
-            </span>
-          </Field>
-          {(vm.runtime as Record<string, unknown> | undefined)
-            ?.egress_container ? (
-            <Field label='出口容器'>
+      {legacyContainerCodex ? (
+        <Card className='border-amber-500/40 bg-amber-500/5'>
+          <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-2'>
+            <CardTitle className='text-sm'>宿主机迁移</CardTitle>
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              className='h-7 text-xs'
+              loading={migrating}
+              onClick={() => setMigrateOpen(true)}
+            >
+              迁移至宿主机并清理空壳容器
+            </Button>
+          </CardHeader>
+          <CardContent className='pt-0 text-xs text-muted-foreground'>
+            该 Codex 实例当前仍登记为旧版{' '}
+            {vm.runtime_type === 'kvm' ? 'KVM' : 'Docker'}{' '}
+            容器形态。推理已优先走宿主机 Rust
+            内核，可一键清理旧空壳容器释放内存并固化为宿主机形态。
+          </CardContent>
+        </Card>
+      ) : null}
+      {hostRuntime ? (
+        <Card>
+          <CardHeader className='pb-2'>
+            <CardTitle className='text-sm'>宿主机运行形态</CardTitle>
+          </CardHeader>
+          <CardContent className='divide-y pt-0'>
+            <Field label='形态'>
+              <RuntimeChip vm={vm} />
+            </Field>
+            <Field label='服务器'>
+              <NodeChip nodeId={vm.node_id} className='text-[11px]' />
+            </Field>
+            <Field label='主机名'>
               <span className='font-mono text-xs'>
                 {String(
-                  (vm.runtime as Record<string, unknown>).egress_container
+                  vm.computer_profile?.device?.hostname ||
+                    (vm.fingerprint as Record<string, unknown> | undefined)
+                      ?.hostname ||
+                    '—'
                 )}
               </span>
             </Field>
-          ) : null}
-          <Field label='guest'>
-            <span className='font-mono text-xs'>
-              {String(
-                (vm.fingerprint as Record<string, unknown> | undefined)
-                  ?.hostname || '未采集'
-              )}
-            </span>
-          </Field>
-        </CardContent>
-      </Card>
+          </CardContent>
+        </Card>
+      ) : (
+        <Card>
+          <CardHeader className='pb-2'>
+            <CardTitle className='text-sm'>容器</CardTitle>
+          </CardHeader>
+          <CardContent className='divide-y pt-0'>
+            <Field label='服务器'>
+              <NodeChip nodeId={vm.node_id} className='text-[11px]' />
+            </Field>
+            <Field label='容器'>
+              <span className='font-mono text-xs'>
+                {String(
+                  (vm.runtime as Record<string, unknown> | undefined)
+                    ?.container ||
+                    vm.container ||
+                    '—'
+                )}
+              </span>
+            </Field>
+            {(vm.runtime as Record<string, unknown> | undefined)
+              ?.egress_container ? (
+              <Field label='出口容器'>
+                <span className='font-mono text-xs'>
+                  {String(
+                    (vm.runtime as Record<string, unknown>).egress_container
+                  )}
+                </span>
+              </Field>
+            ) : null}
+            <Field label='guest'>
+              <span className='font-mono text-xs'>
+                {String(
+                  (vm.fingerprint as Record<string, unknown> | undefined)
+                    ?.hostname || '未采集'
+                )}
+              </span>
+            </Field>
+          </CardContent>
+        </Card>
+      )}
       <VmPhysicalFeaturesCard
         vm={vm}
+        proxy={proxy}
         collecting={busy('/collect-identity')}
+        resetting={busy('/fingerprint/reset')}
         onCollect={() => onAction('/collect-identity')}
+        onResetFingerprint={() => onAction('/fingerprint/reset', {})}
       />
       <VmEnvironmentCard
         vm={vm}
@@ -199,8 +270,8 @@ export function VmOpsTab(props: VmOpsTabProps) {
           loading={busy('/activate') || busy('/deactivate')}
           title={
             isActiveVmPointer(vm)
-              ? '清空面板默认槽位，不影响调度'
-              : '写入 vms/active.json，面板默认接口指向此槽'
+              ? '清空面板默认实例，不影响调度'
+              : '写入 vms/active.json，面板默认接口指向当前实例'
           }
           onClick={() =>
             onAction(isActiveVmPointer(vm) ? '/deactivate' : '/activate')
@@ -214,74 +285,18 @@ export function VmOpsTab(props: VmOpsTabProps) {
           loading={busy('/reload')}
           onClick={() => onAction('/reload')}
         >
-          {gpt ? '重载 Codex kernel' : '重载 worker'}
-        </Button>
-        <Button
-          size='sm'
-          variant='outline'
-          loading={busy('/collect-identity')}
-          onClick={() => onAction('/collect-identity')}
-        >
-          采集特征
+          {gpt ? '重载 Codex kernel' : '重载内核进程'}
         </Button>
         {gpt ? null : (
-          <>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span>
-                  <Button
-                    size='sm'
-                    variant='outline'
-                    disabled={!officialCc || remote}
-                    loading={busy('/official-cc-bootstrap')}
-                    onClick={() =>
-                      onAction('/official-cc-bootstrap', {
-                        force: true,
-                        manual: true,
-                      })
-                    }
-                  >
-                    执行官方初装
-                  </Button>
-                </span>
-              </TooltipTrigger>
-              {remote ? (
-                <TooltipContent>{REMOTE_UNSUPPORTED_TEXT}</TooltipContent>
-              ) : !officialCc ? (
-                <TooltipContent>
-                  官方初装只支持完整 OAuth 凭证，当前槽为{' '}
-                  {credTypeLabel(credType)}
-                </TooltipContent>
-              ) : null}
-            </Tooltip>
-            <Button
-              size='sm'
-              variant='outline'
-              loading={busy('/reconcile-fingerprint')}
-              onClick={() => onAction('/reconcile-fingerprint', {})}
-            >
-              对齐官方指纹
-            </Button>
-          </>
+          <Button
+            size='sm'
+            variant='outline'
+            loading={busy('/reconcile-fingerprint')}
+            onClick={() => onAction('/reconcile-fingerprint', {})}
+          >
+            对齐官方指纹
+          </Button>
         )}
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <span>
-              <Button
-                size='sm'
-                variant='outline'
-                disabled={!canRefresh}
-                loading={busy('/oauth/refresh')}
-                onClick={() => onAction('/oauth/refresh', {})}
-              >
-                刷新凭证
-              </Button>
-            </span>
-          </TooltipTrigger>
-          {refreshBlocked ? (
-            <TooltipContent>{refreshBlocked}</TooltipContent>
-          ) : null}
-        </Tooltip>
       </div>
       {gpt ? null : (
         <>
@@ -302,7 +317,7 @@ export function VmOpsTab(props: VmOpsTabProps) {
                 id='wrap-template-help'
                 className='text-xs text-muted-foreground'
               >
-                用此槽的 Wrap CLI 文件替换现有模板。
+                用当前实例的 Wrap CLI 文件替换现有模板。
               </p>
             </div>
             <Button
@@ -319,27 +334,56 @@ export function VmOpsTab(props: VmOpsTabProps) {
       {gpt ? null : <VmShellCard vm={vm} onChanged={onRefresh} />}
       <Separator />
       <div className='flex flex-wrap gap-2'>
-        <Button size='sm' variant='outline' onClick={onReset}>
-          重置
+        <Button size='sm' variant='destructive-outline' onClick={onReset}>
+          重置槽位
         </Button>
-        <Button size='sm' variant='destructive' onClick={onDelete}>
-          删除此槽位
+        <Button size='sm' variant='destructive-outline' onClick={onDelete}>
+          删除此实例
         </Button>
       </div>
-      <Dialog open={kernelOpen} onOpenChange={setKernelOpen}>
-        <DialogContent>
+      <Dialog
+        open={kernelOpen}
+        onOpenChange={(o) => (o || !repairingKernel) && setKernelOpen(o)}
+      >
+        <DialogContent
+          onEscapeKeyDown={stopIfBusy}
+          onPointerDownOutside={stopIfBusy}
+        >
           <KernelRepairChoices
             remote={remote}
             kernelMode={kernelMode}
             setKernelMode={setKernelMode}
+            busy={repairingKernel}
             onCancel={() => setKernelOpen(false)}
-            onConfirm={(mode) => {
-              setKernelOpen(false)
-              onAction('/wrap-cli/repair', { mode })
-            }}
+            onConfirm={(mode) =>
+              mode === 'traits'
+                ? setConfirmKernelTraits(true)
+                : void runKernelRepair('keep')
+            }
           />
         </DialogContent>
       </Dialog>
+      <ConfirmDialog
+        open={confirmKernelTraits}
+        onOpenChange={setConfirmKernelTraits}
+        title='重建新特征？'
+        desc={`清空 ${vm.id} 家目录与凭证并重抽身份。`}
+        confirmText='确认重建'
+        destructive
+        isLoading={repairingKernel}
+        handleConfirm={() => void runKernelRepair('traits')}
+      />
+      <ConfirmDialog
+        open={migrateOpen}
+        onOpenChange={setMigrateOpen}
+        title='确认迁移至宿主机并清理空壳容器？'
+        desc={`把 ${vm.name || vm.id} 切为宿主机 Rust 内核并清理原 ${vm.runtime_type === 'kvm' ? 'KVM' : 'Docker'} 容器；凭证、代理与统计保留。`}
+        confirmText='确认迁移'
+        isLoading={migrating}
+        handleConfirm={() =>
+          runThen(onAction('/migrate-host'), () => setMigrateOpen(false))
+        }
+      />
     </TabsContent>
   )
 }

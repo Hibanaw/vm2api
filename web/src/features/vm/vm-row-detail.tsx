@@ -2,8 +2,23 @@ import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
-import { fmtResetClock, resetCountdown } from '@/lib/fable-status'
+import { ExternalLink, KeyRound } from 'lucide-react'
+import {
+  expiresAtToMs,
+  fmtResetClock,
+  resetCountdown,
+} from '@/lib/fable-status'
 import { fmtNum, fmtUsd } from '@/lib/format'
+import {
+  geminiAccountStatus,
+  geminiEligibilityNotice,
+  geminiGoogleAccountBadge,
+  geminiInferenceErrorAction,
+  geminiInferenceErrorLabel,
+  geminiQuotaLabel,
+  isGeminiQuotaUnprobeable,
+} from '@/lib/gemini-account-status'
+import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { cn } from '@/lib/utils'
 import {
   fmtHealthPct,
@@ -12,22 +27,32 @@ import {
   SLOT_BG,
   SLOT_LABEL,
 } from '@/lib/vm-health'
-import { formatSlotEmail, slotRawEmail } from '@/lib/vm-kind'
+import { slotCodeOf, slotRawEmail } from '@/lib/vm-kind'
+import { credentialStatus, poolStatus } from '@/lib/vm-status'
 import {
   usageAccountForVm,
   vmCacheHitPct,
   vmCostLedger,
   vmTodayStats,
+  vmTotalRequests,
   vmWeekOutcome,
 } from '@/lib/vm-usage'
 import { Button } from '@/components/ui/button'
+import { StatusMark } from '@/components/status-mark'
+import { AutoStopBadge } from './auto-stop-badge'
+import { CredentialLifecycleStrip } from './credential-lifecycle-panel'
+import { GeminiRowDetailQuota } from './gemini-account-quota'
 import { vmHealthQueryOptions, type VmHealthRange } from './queries'
 import { riskFg } from './usage-meter'
 import {
   ClaudeQuotaObservations,
+  hideEmptyFiveHourCost,
   VmQuotaActions,
   WindowBar,
 } from './usage-windows'
+import { useVmActions } from './vm-actions-context'
+import type { VmPageTheme } from './vm-page-theme'
+import { useVmPerms } from './vm-perms'
 import { vmWindows } from './vm-rack-model'
 import { windowTiming } from './window-timing'
 
@@ -97,8 +122,9 @@ export function HealthAxis({ range }: { range: VmHealthRange }) {
 function HealthCard({ vm }: { vm: Vm }) {
   const [range, setRange] = useState<VmHealthRange>('24h')
   const q = useQuery(vmHealthQueryOptions(vm.id, range, Boolean(vm.gemini)))
-  const slots = range === '7d' ? 84 : 48
-  const slotMin = q.data?.slot_min ?? (range === '7d' ? 120 : 30)
+  const displayRange = q.data?.range ?? range
+  const slots = displayRange === '7d' ? 84 : 48
+  const slotMin = q.data?.slot_min ?? (displayRange === '7d' ? 120 : 30)
   const s = healthSummary(q.data?.buckets ?? null, slots)
   const startMs = q.data ? Date.parse(q.data.start) : null
   return (
@@ -149,8 +175,8 @@ function HealthCard({ vm }: { vm: Vm }) {
               />
             ))}
           </div>
-          <HealthAxis range={range} />
-          <div className='mt-3 grid grid-cols-4 gap-2'>
+          <HealthAxis range={displayRange} />
+          <div className='mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4'>
             <div>
               <span className={KV_LABEL}>成功率</span>
               <b className={cn(KV_VALUE, HEALTH_FG[s.tone])}>
@@ -214,11 +240,22 @@ function HealthCard({ vm }: { vm: Vm }) {
   )
 }
 
-function WindowsCard({ vm, now }: { vm: Vm; now: number }) {
+function WindowsCard({
+  vm,
+  now,
+  theme = 'default',
+}: {
+  vm: Vm
+  now: number
+  theme?: VmPageTheme
+}) {
   const hasToken = Boolean(vm.has_token)
-  const windows = vmWindows(vm)
+  const stale = vm.gemini?.quota_status?.snapshot_state === 'stale'
+  const windows = stale ? [] : vmWindows(vm, now)
+  const geminiUnprobeable =
+    vm.gemini?.auth_method === 'oauth' && isGeminiQuotaUnprobeable(vm.gemini)
   const geminiGroups =
-    vm.gemini?.auth_method === 'oauth'
+    vm.gemini?.auth_method === 'oauth' && !geminiUnprobeable && !stale
       ? (vm.gemini.account?.quota_groups ?? [])
       : []
   return (
@@ -228,13 +265,21 @@ function WindowsCard({ vm, now }: { vm: Vm; now: number }) {
         <span className={CARD_NOTE}>
           {vm.gemini?.auth_method === 'api_key'
             ? 'API Key 按量计费'
-            : '竖线 = 均摊目标 · 节奏 = 实际用量 ÷ 均摊目标'}
+            : geminiUnprobeable
+              ? '不支持前置额度探测 · 按实际请求判定'
+              : '竖线 = 均摊目标 · 节奏 = 实际用量 ÷ 均摊目标'}
         </span>
       </div>
       {vm.gemini?.auth_method === 'api_key' ? (
         <p className='text-xs text-muted-foreground'>
           Gemini API Key 不提供 Antigravity
           订阅额度窗口，费用与请求统计见右侧成本卡。
+        </p>
+      ) : geminiUnprobeable ? (
+        <p className='text-xs text-muted-foreground'>
+          当前计划（Business / Workspace Team
+          等）不支持前置额度探测，额度可用性按实际请求上游返回（如
+          429）判定，请求统计见右侧成本卡。
         </p>
       ) : (
         <div className='grid gap-3'>
@@ -332,11 +377,19 @@ function WindowsCard({ vm, now }: { vm: Vm; now: number }) {
                       {group.windows
                         .map((win) => {
                           const label = win.period === '5h' ? '5H' : '7D'
-                          const used =
-                            win.remaining_fraction == null
-                              ? '未探测'
-                              : `${Math.round((1 - win.remaining_fraction) * 100)}%`
-                          return `${label} ${used}`
+                          const resetMs = expiresAtToMs(win.reset_at)
+                          const expired = resetMs > 0 && resetMs <= now
+                          if (expired || win.remaining_fraction == null) {
+                            return `${label} 未探测`
+                          }
+                          const used = `${Math.round((1 - win.remaining_fraction) * 100)}%`
+                          const left =
+                            resetMs > now
+                              ? resetCountdown(win.reset_at, now)
+                              : null
+                          return left
+                            ? `${label} ${used} (${left})`
+                            : `${label} ${used}`
                         })
                         .join(' · ')}
                     </span>
@@ -344,6 +397,9 @@ function WindowsCard({ vm, now }: { vm: Vm; now: number }) {
                 ))}
               </div>
             </div>
+          ) : null}
+          {vm.gemini ? (
+            <GeminiRowDetailQuota vm={vm} now={now} theme={theme} />
           ) : null}
         </div>
       )}
@@ -390,12 +446,19 @@ function CostCard({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
     {
       label: ledger[2].label,
       note: ledger[2].note,
-      req: null,
+      req:
+        vm.credential_lifecycle != null ||
+        vm.lifetime_usage?.requests != null ||
+        vm.requests != null
+          ? vmTotalRequests(vm, accounts)
+          : null,
       tokens: ledger[2].tokens,
       cost: ledger[2].cost,
       total: true,
     },
   ]
+  if (!acc.window_5h_requests && hideEmptyFiveHourCost(vm, ledger[0]))
+    rows.splice(1, 1)
   const perReq = week.req > 0 && week.cost > 0 ? week.cost / week.req : null
   return (
     <section className={CARD} aria-label='成本拆分'>
@@ -465,49 +528,209 @@ function CostCard({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
           <b className={KV_VALUE}>{hit == null ? '—' : `${hit.toFixed(0)}%`}</b>
         </div>
       </div>
+      <CredentialLifecycleStrip
+        lifecycle={vm.credential_lifecycle}
+        className='mt-2.5'
+      />
     </section>
   )
 }
 
+function RowDetailAccountStatus({ vm }: { vm: Vm }) {
+  const code = slotCodeOf(vm)
+  const email = slotRawEmail(vm)
+  const statusTone = poolStatus(vm)
+  const credTone = credentialStatus(vm)
+  const showCred = Boolean(credTone.text && credTone.text !== statusTone.text)
+
+  if (vm.gemini) {
+    const env = vm.gemini
+    const status = geminiAccountStatus(env, vm.unschedulable_text)
+    const googleBadge = geminiGoogleAccountBadge(env)
+    const notice = geminiEligibilityNotice(env.account, status.lastInference)
+    const quotaLabel = geminiQuotaLabel(env)
+    const failedLabel =
+      status.lastInference?.state === 'failed'
+        ? geminiInferenceErrorLabel(
+            status.lastInference.error_code,
+            status.lastInference.upstream_reason
+          )
+        : null
+    const failedAction =
+      status.lastInference?.state === 'failed'
+        ? geminiInferenceErrorAction(
+            status.lastInference.error_code,
+            status.lastInference.upstream_reason
+          )
+        : null
+    const reason =
+      vm.restriction_text ||
+      status.blocker ||
+      notice?.label ||
+      quotaLabel ||
+      null
+    return (
+      <div
+        data-row-detail-account-status=''
+        className='flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground'
+      >
+        {code ? (
+          <span className='rounded border border-border/70 bg-background/70 px-1 py-px font-mono text-[11px]'>
+            {code}
+          </span>
+        ) : null}
+        <span>{email || '未提供邮箱'}</span>
+        <span>{geminiPlanLabel(env.account) || 'Gemini'}</span>
+        <StatusMark tone={statusTone} />
+        {googleBadge ? (
+          <span
+            data-google-account-badge={googleBadge.kind}
+            className={cn(
+              'inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-px text-[11px] font-semibold',
+              googleBadge.kind === 'verification_required'
+                ? 'border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300'
+                : 'border-red-500/40 bg-red-500/12 text-red-700 dark:text-red-300'
+            )}
+            title={googleBadge.title}
+          >
+            <span>{googleBadge.label}</span>
+            {googleBadge.url && googleBadge.urlLabel ? (
+              <a
+                href={googleBadge.url}
+                target='_blank'
+                rel='noopener noreferrer'
+                className='inline-flex items-center gap-0.5 underline underline-offset-2 hover:opacity-80'
+              >
+                {googleBadge.urlLabel}
+                <ExternalLink className='size-3 shrink-0' aria-hidden />
+              </a>
+            ) : null}
+          </span>
+        ) : null}
+        {showCred ? <span>{credTone.text}</span> : null}
+        <span>
+          {env.models_discovered
+            ? `已发现 ${env.models.length} 个模型`
+            : '尚未拉取模型'}
+        </span>
+        {reason && reason !== statusTone.text ? (
+          <span
+            className={
+              status.blocker || notice
+                ? 'text-[color:var(--status-caution)]'
+                : undefined
+            }
+            title={notice ? `${notice.label}：${notice.action}` : reason}
+          >
+            {reason}
+          </span>
+        ) : null}
+        {failedLabel && failedLabel !== reason ? (
+          <span
+            className='text-[color:var(--status-caution)]'
+            title={failedAction ?? failedLabel}
+          >
+            最近推理：{failedLabel}
+          </span>
+        ) : null}
+      </div>
+    )
+  }
+
+  const detailReason =
+    vm.restriction_text ||
+    vm.unschedulable_text ||
+    (vm.schedulable === false ? '已手动关闭调度' : null)
+  return (
+    <div
+      data-row-detail-account-status=''
+      className='flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground'
+    >
+      {code ? (
+        <span className='rounded border border-border/70 bg-background/70 px-1 py-px font-mono text-[11px]'>
+          {code}
+        </span>
+      ) : null}
+      {email ? <span>{email}</span> : null}
+      <StatusMark tone={statusTone} />
+      {showCred ? <span>{credTone.text}</span> : null}
+      {detailReason && detailReason !== statusTone.text ? (
+        <span className='text-[color:var(--status-caution)]'>
+          {detailReason}
+        </span>
+      ) : null}
+    </div>
+  )
+}
+
 /** 列表行展开区：请求健康 / 用量窗口 / 成本。 */
+function GeminiReauthAction({ vm }: { vm: Vm }) {
+  const actions = useVmActions()
+  const perms = useVmPerms(actions.perms)
+  const env = vm.gemini
+  if (
+    !perms.credential ||
+    !env ||
+    env.auth_method === 'api_key' ||
+    env.auth_state === 'disabled'
+  )
+    return null
+  if (
+    !env.oauth_imported &&
+    env.auth_state !== 'reauth_required' &&
+    env.auth_state !== 'unverified'
+  )
+    return null
+  return (
+    <Button
+      type='button'
+      variant='link'
+      size='sm'
+      className='h-6 px-0 text-xs'
+      onClick={(event) => actions.openReauth(vm, event.currentTarget)}
+    >
+      <KeyRound aria-hidden='true' />
+      {env.oauth_imported
+        ? '完成官方 Google 授权'
+        : env.auth_state === 'reauth_required'
+          ? '重新授权'
+          : '去授权'}
+    </Button>
+  )
+}
+
 export function VmRowDetail({
   vm,
   accounts,
   now,
   onOpenDetail,
   id,
+  theme = 'default',
 }: {
   vm: Vm
   accounts?: UsageAccountRow[]
   now: number
   onOpenDetail: () => void
   id: string
+  theme?: VmPageTheme
 }) {
+  const isOps = theme === 'ops'
+  const perms = useVmPerms()
   return (
     <div
       id={id}
       role='region'
       aria-label={`${vm.id} 明细`}
-      className='border-b border-border/40 bg-muted/40 py-3 pr-4 pl-12'
+      className={cn(
+        'animate-vm-row-detail-in border-b py-3 pr-3 sm:pr-4',
+        isOps
+          ? 'border-border bg-[color:var(--ops-drawer-bg)] pl-3 sm:pl-4'
+          : 'border-border/40 bg-muted/40 pl-3 sm:pl-12'
+      )}
     >
       <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
-        {vm.gemini ? (
-          <div className='flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground'>
-            <span title={slotRawEmail(vm) || undefined}>
-              {slotRawEmail(vm)
-                ? formatSlotEmail(slotRawEmail(vm))
-                : '未提供邮箱'}
-            </span>
-            <span>{vm.gemini.account?.plan || 'Gemini'}</span>
-            <span>
-              {vm.gemini.models_discovered
-                ? `已发现 ${vm.gemini.models.length} 个模型`
-                : '尚未拉取模型'}
-            </span>
-          </div>
-        ) : (
-          <span />
-        )}
+        <RowDetailAccountStatus vm={vm} />
+        {vm.gemini && <GeminiReauthAction vm={vm} />}
         <Button
           type='button'
           variant='link'
@@ -518,9 +741,20 @@ export function VmRowDetail({
           打开完整详情 →
         </Button>
       </div>
-      <div className='grid gap-3 lg:grid-cols-[1.3fr_1fr_1.1fr]'>
+      {vm.auto_stop?.state === 'pending' ||
+      vm.auto_stop?.state === 'completed' ? (
+        <div className='mb-3'>
+          <AutoStopBadge
+            vmId={vm.id}
+            isGemini={Boolean(vm.gemini)}
+            autoStop={vm.auto_stop}
+            canCancel={Boolean(perms.power || perms.admin)}
+          />
+        </div>
+      ) : null}
+      <div className='grid min-w-0 gap-3 lg:grid-cols-[1.3fr_1fr_1.1fr]'>
         <HealthCard vm={vm} />
-        <WindowsCard vm={vm} now={now} />
+        <WindowsCard vm={vm} now={now} theme={theme} />
         <CostCard vm={vm} accounts={accounts} />
       </div>
     </div>

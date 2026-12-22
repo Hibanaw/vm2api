@@ -1,8 +1,10 @@
 import type { Vm, VmDetailPayload } from '@/types/panel-vm'
 import { telemetryEnabled } from '@/features/vm/telemetry-policy'
 import {
+  classifyCragTelemetry,
   telemetryPolicyConfirmed,
   telemetryStatusLabel,
+  type TelemetryStatusOptions,
 } from '@/features/vm/telemetry-status'
 
 export type LiveKey =
@@ -29,7 +31,9 @@ export type SlotState = {
 export function slotState(
   vm: Vm,
   detail:
-    { data?: VmDetailPayload; isPending: boolean; isError: boolean } | undefined
+    | { data?: VmDetailPayload; isPending: boolean; isError: boolean }
+    | undefined,
+  opts: TelemetryStatusOptions = {}
 ): SlotState {
   const on = telemetryEnabled(vm.seed_policy)
   const observed = detail?.isError ? null : detail?.data?.kernel?.telemetry
@@ -44,19 +48,30 @@ export function slotState(
     return { ...base, live: 'unknown', label: '探测原生状态', probing: true }
   }
   if (observed?.state === 'launch_policy') {
-    return {
-      ...base,
-      live: confirmed
-        ? on
-          ? 'policy'
-          : 'off'
+    const health = classifyCragTelemetry(observed, on, opts)
+    const live: LiveKey = !confirmed
+      ? health.kind === 'opted_out'
+        ? 'blocked'
         : vm.status === 'stopped'
           ? 'parked'
-          : 'unknown',
+          : 'unknown'
+      : !on
+        ? 'off'
+        : health.kind === 'verified'
+          ? 'live'
+          : health.kind === 'upload_error' ||
+              health.kind === 'audit_write_error' ||
+              health.kind === 'stalled_backlog' ||
+              health.kind === 'opted_out'
+            ? 'blocked'
+            : 'policy'
+    return {
+      ...base,
+      live,
       label:
-        !confirmed && vm.status === 'stopped'
+        !confirmed && health.kind !== 'opted_out' && vm.status === 'stopped'
           ? '槽已停 · 启动后核验 CRAG'
-          : telemetryStatusLabel(observed, on),
+          : telemetryStatusLabel(observed, on, opts),
     }
   }
   if (!observed) {

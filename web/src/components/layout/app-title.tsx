@@ -18,7 +18,6 @@ import {
   SidebarMenuItem,
   useSidebar,
 } from '@/components/ui/sidebar'
-import { versionQueryOptions } from '@/features/settings/queries'
 import { Button } from '../ui/button'
 
 const CHIP_CLASS =
@@ -71,7 +70,7 @@ export function AppTitle({ version }: { version?: string }) {
               href={REPO_URL}
               target='_blank'
               rel='noreferrer'
-              title='github.com/dofastted/vm2api'
+              title='github.com/Hibanaw/vm2api'
               className={cn(CHIP_CLASS, CHIP_LINK_CLASS, CHIP_PAIR_CLASS)}
             >
               <IconGithub aria-hidden className='size-4 shrink-0' />
@@ -126,38 +125,20 @@ function VersionChip({ version }: { version?: string }) {
 }
 
 function UpdateNotice({ version }: { version?: string }) {
-  const quotaBuild = import.meta.env.VITE_VM2API_QUOTA_CHANNEL === '1'
   const [dismissed, setDismissed] = useState(readDismissedRelease)
-  const { data: official } = useQuery({
+  const { data: latest } = useQuery({
     queryKey: ['github-latest-release'],
     queryFn: () => fetchLatestRelease(REPO_URL),
-    enabled: Boolean(version) && !quotaBuild,
+    meta: { silent: true },
+    enabled: Boolean(version),
     staleTime: RELEASE_CHECK_INTERVAL_MS,
     refetchInterval: RELEASE_CHECK_INTERVAL_MS,
     refetchIntervalInBackground: true,
     refetchOnWindowFocus: false,
+    refetchOnMount: false,
     retry: false,
   })
-  const { data: quota } = useQuery({
-    ...versionQueryOptions(),
-    enabled: Boolean(version) && quotaBuild,
-    refetchInterval: RELEASE_CHECK_INTERVAL_MS,
-    retry: false,
-  })
-  const latest = quotaBuild
-    ? quota?.update_available &&
-      quota.latest_tag &&
-      quota.latest_tag !== dismissed
-      ? {
-          version: quota.latest_tag.replace(/^v/, ''),
-          url: quota.html_url,
-          id: quota.latest_tag,
-        }
-      : null
-    : official && hasNewerRelease(version, official, dismissed)
-      ? { ...official, id: official.version }
-      : null
-  if (!latest) return null
+  if (!latest || !hasNewerRelease(version, latest, dismissed)) return null
   return (
     <div
       role='status'
@@ -185,8 +166,8 @@ function UpdateNotice({ version }: { version?: string }) {
         title='关闭此提示'
         className='grid size-6 shrink-0 cursor-pointer place-items-center rounded-md opacity-70 outline-hidden hover:bg-amber-500/15 hover:opacity-100 focus-visible:ring-2 focus-visible:ring-sidebar-ring'
         onClick={() => {
-          writeDismissedRelease(latest.id)
-          setDismissed(latest.id)
+          writeDismissedRelease(latest.version)
+          setDismissed(latest.version)
         }}
       >
         <X aria-hidden className='size-3.5' />

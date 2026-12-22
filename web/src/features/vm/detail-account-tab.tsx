@@ -1,6 +1,9 @@
-import type { ComponentProps } from 'react'
-import type { Dashboard } from '@/types/panel-overview'
-import type { Vm } from '@/types/panel-vm'
+import { useState, type ComponentProps } from 'react'
+import type {
+  CredentialLifecycleAggregate,
+  CredentialLifecycleSummary,
+  Vm,
+} from '@/types/panel-vm'
 import {
   type CredType,
   authSchemeLabel,
@@ -9,9 +12,16 @@ import {
 } from '@/lib/cred-type'
 import { extraUsageText } from '@/lib/fable-status'
 import { fmtExpiresAt, fmtNum, pct } from '@/lib/format'
+import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
 import { cn } from '@/lib/utils'
-import { formatSlotEmail, isCodexVm, slotRawEmail } from '@/lib/vm-kind'
+import {
+  isCodexVm,
+  isRemoteVm,
+  REMOTE_UNSUPPORTED_TEXT,
+  slotRawEmail,
+} from '@/lib/vm-kind'
 import { claudeTier, credExpiry } from '@/lib/vm-status'
+import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { TabsContent } from '@/components/ui/tabs'
@@ -26,18 +36,19 @@ import { AuthSchemeEditor } from '@/features/vm/auth-scheme-editor'
 import { CodexCredentialPanel } from '@/features/vm/codex-credential-panel'
 import { ConvertOauthToSetupButton } from '@/features/vm/convert-oauth-button'
 import { CredentialEditorButton } from '@/features/vm/credential-editor'
+import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-panel'
 import { CredentialPanel } from '@/features/vm/credential-panel'
 import { Field, Meter } from '@/features/vm/detail-section-primitives'
 import type { VmTodayCounts } from '@/features/vm/detail-today'
 import { OfficialCcCard } from '@/features/vm/official-cc-card'
 import { OpenaiPlanBadge } from '@/features/vm/openai-plan-badge'
-import { isRemoteVm, REMOTE_UNSUPPORTED_TEXT } from '@/features/vm/placement'
 import {
   latestProbe,
   probeOutcome,
   probeSourceLabel,
   type ProbeCheck,
 } from '@/features/vm/probe-status'
+import { SubscriptionExpiryDialog } from '@/features/vm/subscription-expiry-dialog'
 import { VmPackageButton } from '@/features/vm/vm-package-dialog'
 import { useVmPerms } from '@/features/vm/vm-perms'
 
@@ -45,16 +56,17 @@ type VmAccountTabProps = {
   id: string
   vm: Vm
   acc: Record<string, unknown>
-  dash: { data: Dashboard | undefined }
+  active?: boolean
   credType: CredType
   officialCc: boolean
-  u5: number
-  u7: number
   tierKey: string
   todayReadCache: number
   todayWriteCache: number
   todayHit: number | null
   today: VmTodayCounts
+  lifecycle?: CredentialLifecycleSummary | null
+  aggregate?: CredentialLifecycleAggregate | null
+  history?: CredentialLifecycleSummary[]
   canRefresh: boolean
   refreshBlocked: string
   busy: (path: string) => boolean
@@ -70,6 +82,7 @@ export function VmAccountTab(props: VmAccountTabProps) {
     id,
     vm,
     acc,
+    active = true,
     credType,
     officialCc,
     todayReadCache,
@@ -84,6 +97,9 @@ export function VmAccountTab(props: VmAccountTabProps) {
     onCredentialCommitted,
   } = props
   const perms = useVmPerms()
+  const now = useNow(60_000)
+  const [subDialogOpen, setSubDialogOpen] = useState(false)
+  const subExpiry = resolveSubscriptionExpiry(vm, now)
   const blocked = vm.can_import_credential === false
   const gpt = isCodexVm(vm)
   const remote = isRemoteVm(vm)
@@ -110,13 +126,13 @@ export function VmAccountTab(props: VmAccountTabProps) {
         )}
       >
         {perms.credential ? (
-          <Card>
+          <Card className='min-w-0'>
             <CardHeader className='pb-2'>
               <CardTitle className='text-sm'>导入凭证</CardTitle>
             </CardHeader>
             <CardContent className='pt-0'>
               {blocked ? (
-                <div className='space-y-3'>
+                <div className='min-w-0 space-y-3'>
                   <p className='text-sm text-muted-foreground'>
                     该槽需要已绑定且健康的 SOCKS5 才能换票。
                   </p>
@@ -142,7 +158,7 @@ export function VmAccountTab(props: VmAccountTabProps) {
           </Card>
         ) : null}
 
-        <div className='space-y-3'>
+        <div className='min-w-0 space-y-3'>
           <Card>
             <CardHeader className='pb-2'>
               <CardTitle className='text-sm'>账号</CardTitle>
@@ -163,11 +179,40 @@ export function VmAccountTab(props: VmAccountTabProps) {
                   )}
                 </Field>
               ) : null}
-              {gpt ? (
-                <Field label='订阅到期（以凭证为准）' compact>
-                  {fmtExpiresAt(vm.chatgpt_subscription_active_until)}
-                </Field>
-              ) : null}
+              <Field label='订阅到期' compact>
+                <div className='flex flex-wrap items-center gap-1.5'>
+                  <span
+                    className={cn(
+                      subExpiry?.tone === 'bad' &&
+                        'text-[color:var(--status-bad)]',
+                      subExpiry?.tone === 'warn' &&
+                        'text-[color:var(--status-warn)]',
+                      subExpiry?.tone === 'caution' &&
+                        'text-[color:var(--status-caution)]',
+                      !subExpiry && 'text-muted-foreground'
+                    )}
+                    title={subExpiry?.title}
+                  >
+                    {subExpiry ? subExpiry.detailText : '—'}
+                  </span>
+                  {subExpiry ? (
+                    <span className='rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground'>
+                      {subExpiry.source === 'manual' ? '手工' : '凭证'}
+                    </span>
+                  ) : null}
+                  {perms.admin ? (
+                    <Button
+                      type='button'
+                      size='sm'
+                      variant='ghost'
+                      className='h-6 px-1.5 text-xs text-primary'
+                      onClick={() => setSubDialogOpen(true)}
+                    >
+                      {subExpiry ? '修改' : '设置'}
+                    </Button>
+                  ) : null}
+                </div>
+              </Field>
               {credType === 'apikey' ? (
                 <Field label='Key' compact>
                   {vm.has_token ? '已写入' : '—'}
@@ -198,15 +243,19 @@ export function VmAccountTab(props: VmAccountTabProps) {
                   </div>
                 </Field>
               )}
+              {gpt ? null : (
+                <Field label='邮箱' compact>
+                  <span className='text-sm break-all'>
+                    {slotRawEmail(vm) || '—'}
+                  </span>
+                </Field>
+              )}
               <Field label={gpt ? 'ChatGPT 账号' : 'UUID'} compact>
                 {gpt ? (
-                  <span
-                    className='text-sm'
-                    title={slotRawEmail(vm) || undefined}
-                  >
-                    {slotRawEmail(vm)
-                      ? formatSlotEmail(slotRawEmail(vm))
-                      : String(vm.account_uuid || acc.account_id || '—')}
+                  // 详情面管理员审阅用：完整邮箱，不做脱敏
+                  <span className='text-sm break-all'>
+                    {slotRawEmail(vm) ||
+                      String(vm.account_uuid || acc.account_id || '—')}
                   </span>
                 ) : (
                   <span className='font-mono text-xs'>
@@ -257,8 +306,8 @@ export function VmAccountTab(props: VmAccountTabProps) {
             </CardContent>
           </Card>
 
-          <div className='grid grid-cols-2 gap-3'>
-            <Card>
+          <div className='grid grid-cols-1 gap-3 sm:grid-cols-2'>
+            <Card className='min-w-0'>
               <CardHeader className='pb-2'>
                 <CardTitle className='text-sm'>探测</CardTitle>
               </CardHeader>
@@ -291,29 +340,29 @@ export function VmAccountTab(props: VmAccountTabProps) {
                 )}
               </CardContent>
             </Card>
-            <Card>
+            <Card className='min-w-0'>
               <CardHeader className='pb-2'>
                 <CardTitle className='text-sm'>今日</CardTitle>
               </CardHeader>
               <CardContent className='space-y-2 pt-0'>
-                <div className='grid grid-cols-3 gap-2 text-center'>
-                  <div>
+                <div className='grid min-w-0 grid-cols-3 gap-2 text-center'>
+                  <div className='min-w-0'>
                     <div className='text-[11px] text-muted-foreground'>
                       请求
                     </div>
-                    <div className='text-sm font-semibold tabular-nums'>
+                    <div className='truncate text-sm font-semibold tabular-nums'>
                       {fmtNum(today.requests)}
                     </div>
                   </div>
-                  <div>
+                  <div className='min-w-0'>
                     <div className='text-[11px] text-muted-foreground'>入</div>
-                    <div className='text-sm font-semibold tabular-nums'>
+                    <div className='truncate text-sm font-semibold tabular-nums'>
                       {fmtNum(today.input)}
                     </div>
                   </div>
-                  <div>
+                  <div className='min-w-0'>
                     <div className='text-[11px] text-muted-foreground'>出</div>
-                    <div className='text-sm font-semibold tabular-nums'>
+                    <div className='truncate text-sm font-semibold tabular-nums'>
                       {fmtNum(today.output)}
                     </div>
                   </div>
@@ -338,9 +387,17 @@ export function VmAccountTab(props: VmAccountTabProps) {
         </div>
       </div>
 
+      <CredentialLifecyclePanel
+        lifecycle={props.lifecycle ?? vm.credential_lifecycle}
+        aggregate={props.aggregate ?? vm.credential_aggregate}
+        history={props.history ?? vm.credential_history}
+        compact
+      />
+
       {gpt || !perms.admin ? null : officialCc ? (
         <OfficialCcCard
           vmId={id}
+          enabled={active}
           blockedReason={remote ? REMOTE_UNSUPPORTED_TEXT : ''}
         />
       ) : credType !== 'none' ? (
@@ -350,7 +407,14 @@ export function VmAccountTab(props: VmAccountTabProps) {
         </p>
       ) : null}
 
-      <AllowedModelsCard vm={vm} />
+      <AllowedModelsCard vm={vm} enabled={active} />
+      {perms.admin ? (
+        <SubscriptionExpiryDialog
+          vm={vm}
+          open={subDialogOpen}
+          onOpenChange={setSubDialogOpen}
+        />
+      ) : null}
     </TabsContent>
   )
 }

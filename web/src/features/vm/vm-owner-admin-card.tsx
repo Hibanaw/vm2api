@@ -1,11 +1,13 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
-import { Undo2, UserRoundPlus } from 'lucide-react'
+import { Tag, Undo2, UserRoundPlus } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { ConfirmDialog } from '@/components/confirm-dialog'
+import { SupplierBadge } from '@/features/afo/supplier-badge'
+import { SupplierTagDialog } from '@/features/afo/supplier-tag-dialog'
 import { meQueryOptions } from '@/features/auth/queries'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { usersQueryOptions } from '@/features/users/queries'
@@ -30,6 +32,7 @@ export function VmOwnerAdminCard({ vm }: { vm: Vm }) {
   })
   const qc = useQueryClient()
   const [assignOpen, setAssignOpen] = useState(false)
+  const [supplierOpen, setSupplierOpen] = useState(false)
   const [reclaimOpen, setReclaimOpen] = useState(false)
 
   const invalidate = async () => {
@@ -41,6 +44,7 @@ export function VmOwnerAdminCard({ vm }: { vm: Vm }) {
   }
 
   const { mutate: setOwner, isPending } = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (user_id: string | null) => patchVmOwner(vm.id, user_id),
     onSuccess: async (_data, user_id) => {
       toast.success(user_id ? '已分配给租户' : '已收回进平台池')
@@ -70,6 +74,13 @@ export function VmOwnerAdminCard({ vm }: { vm: Vm }) {
               {vmOriginLabel(vm.origin)}
             </span>
           </Field>
+          <Field label='供应商标记'>
+            <SupplierBadge
+              vm={vm}
+              showUntagged
+              onClick={() => setSupplierOpen(true)}
+            />
+          </Field>
           <div className='flex flex-wrap gap-2'>
             <Button
               size='sm'
@@ -78,6 +89,14 @@ export function VmOwnerAdminCard({ vm }: { vm: Vm }) {
               onClick={() => setAssignOpen(true)}
             >
               <UserRoundPlus /> 分配给租户
+            </Button>
+            <Button
+              size='sm'
+              variant='outline'
+              disabled={isPending}
+              onClick={() => setSupplierOpen(true)}
+            >
+              <Tag /> 标记供应商
             </Button>
             {canReclaimVm(vm) ? (
               <Button
@@ -98,6 +117,11 @@ export function VmOwnerAdminCard({ vm }: { vm: Vm }) {
         pending={isPending}
         onOpenChange={setAssignOpen}
         onConfirm={(userId) => setOwner(userId)}
+      />
+      <SupplierTagDialog
+        vm={vm}
+        open={supplierOpen}
+        onOpenChange={setSupplierOpen}
       />
       <ConfirmDialog
         open={reclaimOpen}

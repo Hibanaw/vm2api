@@ -10,7 +10,7 @@ const state = vi.hoisted(() => ({
   cursor: 0,
   refCursor: 0,
   effects: [] as Array<() => void | (() => void)>,
-  layouts: [] as Array<() => void>,
+  layouts: [] as Array<() => void | (() => void)>,
   fields: [] as Array<Parameters<typeof PreviewField>[0]>,
 }))
 
@@ -32,7 +32,8 @@ vi.mock('react', async (importOriginal) => ({
     return state.refs[index]
   },
   useEffect: (effect: () => void | (() => void)) => state.effects.push(effect),
-  useLayoutEffect: (effect: () => void) => state.layouts.push(effect),
+  useLayoutEffect: (effect: () => void | (() => void)) =>
+    state.layouts.push(effect),
 }))
 vi.mock('./crag-preview-field', () => ({
   PreviewField: (props: Parameters<typeof PreviewField>[0]) => {
@@ -104,6 +105,7 @@ beforeEach(() => {
   vi.stubGlobal('document', {
     referrer: '',
     documentElement: {
+      style: { colorScheme: '' },
       classList: {
         contains: (name: string) => classes.has(name),
         add: (...names: string[]) => names.forEach((name) => classes.add(name)),
@@ -119,7 +121,12 @@ beforeEach(() => {
     })
   )
   render()
-  cleanup = state.effects[0]()
+  const initialLayoutCleanup = state.layouts[0]?.()
+  const effectCleanup = state.effects[0]?.()
+  cleanup = () => {
+    effectCleanup?.()
+    initialLayoutCleanup?.()
+  }
 })
 
 afterEach(() => {
@@ -131,7 +138,7 @@ afterEach(() => {
 describe('preview parent channel', () => {
   it('acknowledges only after rendering and the commit effect, then restores theme', () => {
     expect(parent.postMessage).toHaveBeenCalledExactlyOnceWith(
-      { type: 'crag-preview:ready', caps: ['layout-1'] },
+      { type: 'crag-preview:ready', caps: ['layout-1', 'product-1'] },
       '*'
     )
     receive()
@@ -283,10 +290,19 @@ describe('preview parent channel', () => {
     expect(parent.postMessage).not.toHaveBeenCalled()
   })
 
-  it('declares the layout-1 capability so the parent keeps sending layout', () => {
+  it('declares layout-1 and product-1 capabilities and relays product switch messages', () => {
     const [[message]] = parent.postMessage.mock.calls
     expect(message.type).toBe('crag-preview:ready')
     expect(message.caps).toContain('layout-1')
+    expect(message.caps).toContain('product-1')
+    receive({ ...draft, product: 'craggemini' })
+    const canvas = render()
+    expect(canvas.props.product).toBe('craggemini')
+    canvas.props.onSwitchProduct?.('crag-v2')
+    expect(parent.postMessage).toHaveBeenLastCalledWith(
+      { type: 'crag-preview:product', product: 'crag-v2' },
+      origin
+    )
   })
 
   it('applies an incoming layout draft instead of dropping the whole message', () => {
@@ -370,5 +386,98 @@ describe('preview parent channel', () => {
       value: '不允许',
     })
     expect(parent.postMessage).not.toHaveBeenCalled()
+  })
+
+  it('applies CRAGGemini commerce.access_pass drafts and relays access_pass selection', () => {
+    receive({
+      ...draft,
+      product: 'craggemini',
+      selected: 'custom',
+      draft: {
+        plans: [],
+        commerce: {
+          unit_amount_minor: 2000,
+          max_amount_minor: 999900,
+          min_slots: 1,
+          max_slots: 100,
+          min_months: 1,
+          max_months: 12,
+          custom_enabled: true,
+          custom_renewable: true,
+          access_pass: {
+            enabled: true,
+            amount_minor: 10000,
+            bonus_slots: 2,
+            bonus_days: 30,
+            name: 'CRAGGemini 使用权',
+          },
+        },
+      },
+    })
+    const canvas = render()
+    expect(html).toContain('新用户首次必选 · 一次性永久授权')
+    expect(html).toContain('一次买断 · 永久有效')
+    expect(html).toContain('¥100')
+    expect(html).toContain('¥120')
+    state.layouts.forEach((effect) => effect())
+    expect(parent.postMessage).toHaveBeenLastCalledWith(
+      { type: 'crag-preview:applied', seq: 1 },
+      origin
+    )
+    canvas.props.onPick('access_pass')
+    expect(parent.postMessage).toHaveBeenLastCalledWith(
+      { type: 'crag-preview:select', sku: 'access_pass' },
+      origin
+    )
+    canvas.props.onFocus?.('access_pass')
+    expect(parent.postMessage).toHaveBeenLastCalledWith(
+      { type: 'crag-preview:focus', sku: 'access_pass', field: 'price' },
+      origin
+    )
+    state.fields
+      .find((field) => field.label === '使用权名称')
+      ?.onSave('新使用权')
+    expect(parent.postMessage).toHaveBeenLastCalledWith(
+      {
+        type: 'crag-preview:edit',
+        target: 'access_pass',
+        field: 'name',
+        value: '新使用权',
+      },
+      origin
+    )
+    state.fields
+      .find((field) => field.label === '使用权说明')
+      ?.onSave('新门槛说明')
+    expect(parent.postMessage).toHaveBeenLastCalledWith(
+      {
+        type: 'crag-preview:edit',
+        target: 'access_pass',
+        field: 'description',
+        value: '新门槛说明',
+      },
+      origin
+    )
+  })
+
+  it('applies hash ?theme=light and color-scheme on initial layout before message arrives and removes animate-pulse', () => {
+    expect(html).not.toContain('animate-pulse')
+    cleanup?.()
+    classes = new Set(['dark'])
+    Object.defineProperty(window, 'location', {
+      value: {
+        ancestorOrigins: [origin],
+        search: '',
+        hash: '#/crag-preview?theme=light',
+      },
+      configurable: true,
+    })
+    render()
+    const cleanLayout = state.layouts[0]?.()
+    expect(classes.has('light')).toBe(true)
+    expect(classes.has('dark')).toBe(false)
+    expect(document.documentElement.style.colorScheme).toBe('light')
+    cleanLayout?.()
+    expect(classes.has('dark')).toBe(true)
   })
 })

@@ -1,0 +1,862 @@
+use super::{InflightCasGuard, SchedulerEngine, SelectionProbeBudget};
+use crate::account_cap::AccountConcurrency;
+use crate::admission::{self, AdmittedCandidate};
+use crate::daily_gate::{DailySessionLedger, SessionGateLimits};
+use crate::node_state::NodeRuntimeState;
+use crate::pool_queue::ReservedSlot;
+use crate::snapshot::IndexedSnapshot;
+use compact_str::CompactString;
+use scheduler_proto::{
+    AcquireRequest, BackendNodeConfig, DecisionExplain, ExcludeReason, ExcludedEntry, LeaseId,
+    NodeType, PoolConfig, PoolId, PoolMemberConfig, ScopedSessionKey,
+};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub(super) enum Authorization {
+    Local,
+    Busy,
+    Shared(Box<dyn crate::execution::ExecutionPermit>),
+}
+
+impl SchedulerEngine {
+    pub fn has_execution_board(&self) -> bool {
+        self.execution.get().is_some()
+    }
+
+    /// Install once during gateway startup, before accepting any requests.
+    pub fn install_execution_board(
+        &self,
+        board: Arc<dyn crate::execution::ExecutionBoard>,
+    ) -> Result<(), &'static str> {
+        if !self.leases.is_empty() {
+            return Err("scheduler already serving");
+        }
+        self.execution
+            .set(board)
+            .map_err(|_| "execution board already installed")
+    }
+
+    pub(super) async fn authorize_candidate(
+        &self,
+        node: &BackendNodeConfig,
+        rt: &NodeRuntimeState,
+        dry_run: bool,
+    ) -> Result<Authorization, crate::execution::ExecutionUnavailable> {
+        let Some(board) = self.execution.get().filter(|_| !dry_run) else {
+            return Ok(Authorization::Local);
+        };
+        let (local, external, effective, _) = rt.fast.load_packed();
+        let cap = node
+            .capacity
+            .max_concurrency
+            .min(u32::from(effective))
+            .saturating_sub(u32::from(external));
+        if u32::from(local) >= cap {
+            return Ok(Authorization::Busy);
+        }
+        Ok(match board.claim(&node.node_key, cap).await? {
+            Some(permit) => Authorization::Shared(permit),
+            None => Authorization::Busy,
+        })
+    }
+
+    pub(super) fn bind_execution(
+        &self,
+        auth: Authorization,
+        slot: Option<ReservedSlot>,
+    ) -> Option<ReservedSlot> {
+        if let Authorization::Shared(permit) = auth {
+            // Recheck live health and session gates after I/O. Never wait for
+            // another slot while holding this grant.
+            if let Some(s) = &slot {
+                self.execution_permits.insert(s.lease_id.clone(), permit);
+            } else {
+                permit.release();
+            }
+        }
+        slot
+    }
+
+    pub(super) fn pool_last_probe_ts(&self, pool_id: &PoolId) -> Option<u64> {
+        self.pool_last_probe_at_ms
+            .get(pool_id)
+            .map(|slot| slot.load(Ordering::Acquire))
+            .filter(|&ts| ts > 0)
+    }
+
+    /// Lock-free CAS claim for the pool-level probeOne throttle window (zero nested locks).
+    /// When no failed probe has armed the pool window (`cur == 0`), returns a no-op guard so
+    /// concurrent head-of-line unlock across distinct cooled nodes remains intact. Once armed,
+    /// strictly one probe can claim the post-1000ms wake-up slot; any reservation failure rolls
+    /// back via `Drop`.
+    fn try_claim_pool_probe_slot(&self, pool_id: &PoolId, now: u64) -> Option<PoolProbeClaimGuard> {
+        let Some(slot) = self
+            .pool_last_probe_at_ms
+            .get(pool_id)
+            .map(|e| e.value().clone())
+        else {
+            return Some(PoolProbeClaimGuard::noop());
+        };
+        let claimed = now.max(1);
+        let mut cur = slot.load(Ordering::Acquire);
+        loop {
+            if cur == 0 {
+                return Some(PoolProbeClaimGuard::noop());
+            }
+            if now.saturating_sub(cur) < admission::PROBE_ONE_MIN_INTERVAL_MS {
+                return None;
+            }
+            match slot.compare_exchange_weak(cur, claimed, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    return Some(PoolProbeClaimGuard {
+                        slot: Some(slot),
+                        prev: cur,
+                        claimed,
+                        armed: true,
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub(super) fn record_pool_probe_timestamp(&self, pool_id: &PoolId, ts: u64) {
+        let slot = self
+            .pool_last_probe_at_ms
+            .entry(pool_id.clone())
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .clone();
+        slot.fetch_max(ts.max(1), Ordering::AcqRel);
+    }
+
+    pub(super) fn clear_pool_probe_timestamp(&self, pool_id: &PoolId) {
+        if let Some(slot) = self.pool_last_probe_at_ms.get(pool_id) {
+            slot.store(0, Ordering::Release);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn try_reserve_candidate(
+        &self,
+        budget: &mut SelectionProbeBudget,
+        explain: &mut DecisionExplain,
+        snap: &IndexedSnapshot,
+        pool: &PoolConfig,
+        cand: &AdmittedCandidate<'_>,
+        req: &AcquireRequest,
+        session_key: &ScopedSessionKey,
+        stood_in: bool,
+        preserve_machine_home: bool,
+        allow_lru_evict: bool,
+        dry_run: bool,
+        now: u64,
+    ) -> Result<Option<ReservedSlot>, scheduler_proto::ScheduleError> {
+        let admitted = budget.admit(&cand.node_key);
+        explain.probe_budget_used = budget.used() as u32;
+        if !admitted || budget.blocked.contains(&cand.node_key) {
+            return Ok(None);
+        }
+        let rt = cand
+            .node_rt
+            .clone()
+            .unwrap_or_else(|| self.get_or_ensure_node_state(&cand.node_key));
+        let member = pool
+            .members
+            .iter()
+            .find(|m| m.node_key == cand.node_key)
+            .cloned()
+            .unwrap_or(PoolMemberConfig {
+                node_key: cand.node_key.clone(),
+                node_type: cand.node_type,
+                node_id: cand.node_id.clone(),
+                enabled: true,
+                member_role: cand.member_role,
+                weight_tier_override: Some(cand.effective_weight_tier),
+                sub_weight_override: Some(cand.sub_weight),
+                prompt_mask_override: None,
+                member_order: cand.member_order,
+            });
+        let auth = self
+            .authorize_candidate(cand.node_cfg, &rt, dry_run)
+            .await
+            .map_err(|_| {
+                // Loss of authority must never wait on an unrelated busy node.
+                budget.blocked.clear();
+                scheduler_proto::ScheduleError::PoolExhausted {
+                    retry_after_sec: Some(1),
+                    explain: Box::new(explain.clone()),
+                }
+            })?;
+        if matches!(auth, Authorization::Busy) {
+            budget.blocked.push(cand.node_key.clone());
+            return Ok(None);
+        }
+        let slot = self.try_reserve_slot(
+            snap,
+            pool,
+            &member,
+            cand.node_cfg,
+            &rt,
+            req,
+            session_key,
+            stood_in,
+            preserve_machine_home,
+            cand.continuing,
+            cand.continuing_known_session,
+            cand.continuing_own_session,
+            cand.is_probe_one,
+            allow_lru_evict,
+            dry_run,
+            Some(&mut *explain),
+            if self.execution.get().is_some() {
+                self.now_ms()
+            } else {
+                now
+            },
+        );
+        Ok(self.bind_execution(auth, slot))
+    }
+
+    /// Atomic CAS fast-path + live cold gate verification + atomic daily session gate reservation.
+    /// NEVER nests `NodeMutable` with `DailySessionLedger`, `PoolAdmissionQueue`, or `SessionGate`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_reserve_slot(
+        &self,
+        snap: &IndexedSnapshot,
+        pool: &PoolConfig,
+        member: &PoolMemberConfig,
+        node: &BackendNodeConfig,
+        rt: &NodeRuntimeState,
+        req: &AcquireRequest,
+        session_key: &ScopedSessionKey,
+        stood_in: bool,
+        preserve_machine_home: bool,
+        continuing: bool,
+        continuing_known_session: bool,
+        continuing_own_session: bool,
+        is_probe_one: bool,
+        allow_lru_evict: bool,
+        dry_run: bool,
+        explain: Option<&mut DecisionExplain>,
+        now: u64,
+    ) -> Option<ReservedSlot> {
+        if req.api_key_scope.image_model_ids.is_some()
+            && (snap.config_version() != self.config_snapshot().config_version()
+                || !admission::request_matches_static_node(pool, member, node, req))
+        {
+            return None;
+        }
+        let is_admin_pin =
+            req.is_admin_diagnostic && req.pin_node_key.as_deref().is_some_and(|k| !k.is_empty());
+        let cap = &node.capacity;
+
+        // 1. Lock-free single-word CAS reservation on `AtomicNodeFast::packed_cap` (zero lock if full/busy!).
+        let mut cas_guard = if !dry_run {
+            if !rt
+                .fast
+                .try_inc_inflight_cas(cap.max_concurrency, is_admin_pin)
+            {
+                return None;
+            }
+            let mut guard = InflightCasGuard::new(rt);
+            // 1b. Optional account-level cap: one atomic check-and-increment on the shared
+            // account counter, taken BEFORE `NodeMutable` (never nested). A node that loses this
+            // race is refused exactly like a node that raced full on its own CAS: the guard
+            // drops the node reservation on the way out. Admin pins bypass it like they bypass
+            // the per-node cap.
+            if !is_admin_pin {
+                let account_cap = snap.raw.codex_quota.account_max_concurrency;
+                if let Some(key) = AccountConcurrency::shared_key(node).filter(|_| account_cap > 0)
+                {
+                    if !self.account_caps.try_acquire(&key, account_cap) {
+                        if let Some(ex) = explain {
+                            ex.excluded.push(ExcludedEntry {
+                                pool_id: pool.id.clone(),
+                                node: node.node_key.clone(),
+                                reason: ExcludeReason::CapacityFull,
+                                detail: format!(
+                                    "account_concurrency={}/{}",
+                                    self.account_caps.in_flight(&key),
+                                    account_cap
+                                ),
+                                transient_ban: None,
+                            });
+                        }
+                        return None;
+                    }
+                    guard = guard.with_account(&self.account_caps, key);
+                }
+            }
+            Some(guard)
+        } else {
+            None
+        };
+
+        // A fallback pool has its own caller namespace. Recheck before charging a child.
+        let (parent_key, ancestors) = self.verified_lineage(req, pool, now).unzip();
+        // A repeated ID must not grow a cycle of retained C -> G -> C paths.
+        let mut ancestors = ancestors.flatten();
+        if let Some(prior) = ancestors
+            .as_ref()
+            .and_then(|path| path.find(&req.session_id))
+        {
+            ancestors = prior.parent.clone();
+        }
+
+        // Claim the pool-level probeOne throttle slot BEFORE taking `NodeMutable` (zero nested
+        // locks). Automatically rolls back via `Drop` if node/daily reservation fails below.
+        let mut pool_probe_claim = if is_probe_one && !dry_run {
+            Some(self.try_claim_pool_probe_slot(&pool.id, now)?)
+        } else {
+            None
+        };
+
+        let effective_weight_tier =
+            admission::resolve_live_effective_weight_tier(member, node, Some(rt), now);
+        let sub_weight = member
+            .sub_weight_override
+            .unwrap_or(node.sub_weight)
+            .clamp(1, 1000);
+
+        let (lease_id, daily_check_info, root_online) = {
+            let mut st = rt.inner.lock();
+            // Read before this lease marks the root online itself.
+            let root_online = DailySessionLedger::codex_child_root(req).is_some()
+                && parent_key
+                    .as_ref()
+                    .is_some_and(|pk| st.has_seat_for(pk, now));
+
+            // Selection, the CAS and queue handoff may all precede a sync.
+            // Only charge the selected capacity while its version is current.
+            if self.config.load().config_version() != snap.config_version() {
+                return None;
+            }
+
+            // Also covers pinned diagnostics, queue handoff and marks learned since selection.
+            if req.input_audio
+                && node.node_type == NodeType::CodexVm
+                && st.audio_unsupported(&req.model, now)
+            {
+                if let Some(ex) = explain {
+                    ex.excluded.push(admission::audio_exclusion(pool, node));
+                }
+                return None;
+            }
+
+            let effective_plan_tier: Option<CompactString> = if st.plan_tier_live_authoritative {
+                st.plan_tier_override.clone()
+            } else {
+                node.plan_tier.clone()
+            };
+            let effective_override = if st.quota_override_live_authoritative {
+                st.quota_override_live.clone()
+            } else {
+                node.quota_override.clone()
+            };
+
+            // Live gate re-check atomically inside `NodeMutable` lock (covers queued wakeups & races!)
+            let group_keys = admission::applicable_gemini_group_keys(
+                req.model_group.as_deref(),
+                req.quota_group.as_deref(),
+            );
+            if !is_admin_pin {
+                if is_probe_one {
+                    let strict_no_probe = node.node_type == NodeType::GeminiEnv
+                        && ((st.node_cooldown_until_ms > now
+                            && st.node_cooldown_reason.as_deref() == Some("quota_exhausted"))
+                            || admission::active_model_cooldown(
+                                &st,
+                                &req.model,
+                                req.model_group.as_deref(),
+                                req.quota_group.as_deref(),
+                                now,
+                            )
+                            .is_some_and(|a| a.has_quota_exhausted)
+                            || group_keys.iter().any(|&g| {
+                                st.model_group_cooldowns.get(g).is_some_and(|mc| {
+                                    mc.until_ms > now && mc.reason.as_str() == "quota_exhausted"
+                                })
+                            }));
+                    if strict_no_probe
+                        || admission::codex_probe_blocked(
+                            node,
+                            Some(&st),
+                            &st.snapshot_metrics_at(cap, now),
+                            &snap.raw.codex_quota,
+                            continuing_own_session,
+                            now,
+                        )
+                        || (st.node_cooldown_until_ms > now
+                            && st.node_cooldown_reason.as_deref() == Some("auth_error"))
+                        || st.probe_in_flight
+                        || (st.last_probe_at_ms > 0
+                            && now.saturating_sub(st.last_probe_at_ms)
+                                < admission::PROBE_ONE_MIN_INTERVAL_MS)
+                        || st.permanent_unschedulable
+                        || !st.effective_schedulable()
+                        || !st.active_hours_ok
+                        || !st.proxy_ready
+                        || !st.effective_crag_license_ok()
+                        || (node.node_type == NodeType::CodexVm
+                            && st.openai_degraded_restricted
+                            && !admission::openai_degraded_request_exempt(req, node))
+                        || st.transient_ban_blocks_dispatch(now)
+                        || (st.host_memory_pressure && !continuing)
+                        || (st.new_sessions_blocked && !continuing_known_session)
+                    {
+                        return None;
+                    }
+                } else {
+                    let (cls, _) = admission::classify_node_with_state(
+                        snap,
+                        pool,
+                        member,
+                        node,
+                        Some(&st),
+                        Some(req),
+                        continuing,
+                        continuing_known_session,
+                        continuing_own_session,
+                        None, // Daily ledger verified right after releasing `st` lock (no nesting!)
+                        Some(&self.account_caps),
+                        now,
+                    );
+                    if !cls.dispatchable_now {
+                        return None;
+                    }
+                }
+            } else if node.node_type != NodeType::GeminiEnv
+                && !is_probe_one
+                && (st.node_cooldown_until_ms > now
+                    || st.transient_ban_blocks_dispatch(now)
+                    || admission::active_model_cooldown(
+                        &st,
+                        &req.model,
+                        req.model_group.as_deref(),
+                        req.quota_group.as_deref(),
+                        now,
+                    )
+                    .is_some())
+            {
+                return None;
+            }
+
+            // Concurrency & kernel-saturation limit (SSOT: `node.capacity` already resolves
+            // inherited tier defaults vs. per-slot overrides, matching `admission` / `live_snapshot`).
+            let eff_max_concurrency = st.effective_max_concurrency(cap);
+            // A wrap kernel that reports `ready_slots == 0` has every resident process slot
+            // taken: a NEW session would be refused by the kernel itself with its local
+            // no-capacity 503. A session already resident on it (own sticky session continuing)
+            // still gets served by its own live process.
+            let kernel_slots_full =
+                !is_admin_pin && !continuing_own_session && now < st.kernel_full_until_ms();
+            if (!is_admin_pin && st.kernel_busy)
+                || kernel_slots_full
+                || eff_max_concurrency == 0
+                || st.effective_in_flight() >= eff_max_concurrency
+            {
+                return None;
+            }
+
+            // Non-ephemeral session, held-seat, primary-session, subagent, and RPM checks
+            if !req.is_ephemeral_probe {
+                if !dry_run && st.prune_expired_held_seats(now) {
+                    st.sync_fast(&rt.fast);
+                }
+
+                let mut need_evict_any = false;
+                let existing_turn = st.active_sessions.contains_key(session_key);
+                if existing_turn
+                    && st.active_session_parents.get(session_key) != parent_key.as_ref()
+                {
+                    return None;
+                }
+                let root = parent_key.as_ref().unwrap_or(session_key);
+                let already_active = st.has_online_root(root);
+                let merging_idle = parent_key.is_some()
+                    && st.can_be_idle(session_key)
+                    && st
+                        .held_seats
+                        .get(session_key)
+                        .is_some_and(|h| h.held_until_ms > now);
+                if cap.max_sessions > 0 {
+                    if !already_active && st.online_root_count() >= cap.max_sessions {
+                        return None;
+                    }
+                    let has_own_seat = merging_idle || st.has_seat_for(root, now);
+                    if !has_own_seat && st.occupied_seat_count_at(now) >= cap.max_sessions {
+                        if !allow_lru_evict || !st.has_evictable_idle_held_seat(now, false) {
+                            return None;
+                        }
+                        need_evict_any = true;
+                    }
+                }
+
+                let mut need_evict_primary = false;
+                if let Some(max_primary) = cap.max_primary_sessions {
+                    if !already_active && st.online_root_count() >= max_primary {
+                        return None;
+                    }
+                    let has_own_primary = merging_idle
+                        || already_active
+                        || st
+                            .held_seats
+                            .get(root)
+                            .is_some_and(|h| h.is_primary && h.held_until_ms > now);
+                    if !has_own_primary && st.occupied_primary_seat_count_at(now) >= max_primary {
+                        if !allow_lru_evict || !st.has_evictable_idle_held_seat(now, true) {
+                            return None;
+                        }
+                        need_evict_primary = true;
+                    }
+                }
+                if let (Some(max_sub), Some(pk)) =
+                    (cap.max_subagents_per_session, parent_key.as_ref())
+                {
+                    let cur_subs = st.active_subagents.get(pk).copied().unwrap_or(0);
+                    if !existing_turn && cur_subs >= max_sub {
+                        return None;
+                    }
+                }
+
+                if let Some(max_rpm) = cap.max_rpm {
+                    st.prune_rpm(now);
+                    if (st.rpm_ring.len() as u32) >= max_rpm {
+                        return None;
+                    }
+                }
+
+                // Perform LRU idle held-seat eviction only AFTER all admission checks (including RPM) passed.
+                if !dry_run && need_evict_primary {
+                    if let Some(max_primary) = cap.max_primary_sessions {
+                        while st.occupied_primary_seat_count_at(now) >= max_primary {
+                            st.evict_oldest_idle_held_seat(now, true)?;
+                        }
+                    }
+                }
+                if !dry_run && need_evict_any && cap.max_sessions > 0 {
+                    while st.occupied_seat_count_at(now) >= cap.max_sessions {
+                        st.evict_oldest_idle_held_seat(now, false)?;
+                    }
+                }
+            }
+
+            let daily_limit = if node.node_type == NodeType::CodexVm {
+                SessionGateLimits::daily_only(snap.raw.codex_quota.daily_session_limit)
+            } else {
+                SessionGateLimits {
+                    daily: DailySessionLedger::resolve_limit(
+                        snap.raw.anthropic_quota.as_ref(),
+                        node,
+                        effective_plan_tier.as_deref(),
+                        effective_override.as_ref(),
+                    ),
+                    hourly: DailySessionLedger::resolve_hourly_limit(
+                        snap.raw.anthropic_quota.as_ref(),
+                        node,
+                        effective_plan_tier.as_deref(),
+                    ),
+                }
+            };
+            let node_daily_used = st.daily_sessions_used;
+
+            let lease_id = if dry_run {
+                CompactString::const_new("dry_run")
+            } else {
+                let id = self.next_lease_id();
+                st.in_flight = st.in_flight.saturating_add(1);
+                st.live_leases.insert(id.clone());
+                if is_probe_one {
+                    st.probe_in_flight = true;
+                    st.last_probe_at_ms = now.max(1);
+                }
+                // Q1 = B: claim the single half-open probe atomically with the reservation.
+                st.note_reserved_for_transient_ban(&id, now);
+                if !req.is_ephemeral_probe {
+                    st.begin_root_turn(parent_key.as_ref().unwrap_or(session_key));
+                    *st.active_sessions.entry(session_key.clone()).or_insert(0) += 1;
+                    if let Some(mid) = req.machine_id.as_deref().filter(|s| !s.is_empty()) {
+                        st.active_session_machines
+                            .insert(session_key.clone(), CompactString::from(mid));
+                    }
+                    if let Some(pk) = parent_key.as_ref() {
+                        if st
+                            .active_session_parents
+                            .insert(session_key.clone(), pk.clone())
+                            .is_none()
+                        {
+                            // Hide the old independent seat with the child reservation. Keep
+                            // its original expiry until daily admission and handoff succeed.
+                            st.set_idle(session_key, false);
+                            *st.active_subagents.entry(pk.clone()).or_insert(0) += 1;
+                        }
+                    } else {
+                        *st.active_primary_sessions
+                            .entry(session_key.clone())
+                            .or_insert(0) += 1;
+                    }
+                    st.prune_rpm(now);
+                    st.rpm_ring.push_back(now);
+                }
+                st.sync_fast(&rt.fast);
+                id
+            };
+            (lease_id, (daily_limit, node_daily_used), root_online)
+        }; // `NodeMutable` lock released!
+
+        // Disarm the raw CAS guard now that `st` and `rt.fast` are in lockstep;
+        // if daily ledger fails below, we roll back BOTH `st` and `rt.fast` cleanly.
+        // The account-level reservation moves onto the slot, so every later rollback path
+        // releases it together with the node slot.
+        let reserved_account_key = cas_guard
+            .as_ref()
+            .and_then(InflightCasGuard::account_key)
+            .cloned();
+        if let Some(mut g) = cas_guard.take() {
+            g.disarm();
+        }
+
+        // 2. Atomic daily session creation gate check/reservation (outside `NodeMutable` lock!)
+        let (daily_limit, node_daily_used) = daily_check_info;
+        let mut reserved_daily_account: Option<CompactString> = None;
+        if !daily_limit.is_off() {
+            let tz = snap
+                .raw
+                .anthropic_quota
+                .as_ref()
+                .map(|p| p.quota.daily_session_gate.reset_timezone.as_str())
+                .unwrap_or("UTC");
+            let acc_key = DailySessionLedger::account_key(node);
+            let is_summary_fork =
+                req.is_ephemeral_probe && req.session_id_source.as_deref() == Some("summary_fork");
+            let exempt = is_admin_pin
+                || continuing_own_session
+                || root_online
+                || is_summary_fork
+                || (node.node_type == NodeType::CodexVm && req.is_ephemeral_probe);
+            // A Codex child thread is charged to its root only when the server knows that root:
+            // a live lineage or the root's own daily entry on this account. Otherwise it is an
+            // ordinary new session.
+            let own_sid = DailySessionLedger::session_key(
+                node.node_type,
+                &req.api_key_scope.api_key_id,
+                &req.session_id,
+            );
+            let root_sid = DailySessionLedger::request_session_key(node.node_type, req, |k| {
+                self.daily_ledger
+                    .is_session_continuing_for_account(&acc_key, k, now)
+            });
+            let under_root = root_sid != own_sid
+                && (parent_key.is_some()
+                    || self
+                        .daily_ledger
+                        .is_session_continuing_for_account(&acc_key, &root_sid, now));
+            let daily_sid = if under_root { root_sid } else { own_sid };
+            let ok = if dry_run || under_root || !DailySessionLedger::countable(node.node_type, req)
+            {
+                self.daily_ledger.is_available_gated(
+                    &acc_key,
+                    daily_limit,
+                    node_daily_used,
+                    Some(daily_sid.as_str()),
+                    exempt,
+                    tz,
+                    now,
+                )
+            } else {
+                let res = self.daily_ledger.try_reserve_gated(
+                    &acc_key,
+                    daily_limit,
+                    node_daily_used,
+                    &lease_id,
+                    &daily_sid,
+                    exempt,
+                    tz,
+                    now,
+                );
+                if res && !exempt {
+                    reserved_daily_account = Some(acc_key);
+                }
+                res
+            };
+            if !ok {
+                if !dry_run {
+                    self.rollback_node_slot_raw(
+                        rt,
+                        &lease_id,
+                        session_key,
+                        parent_key.as_ref(),
+                        req.is_ephemeral_probe,
+                        is_probe_one,
+                        reserved_account_key.as_ref(),
+                    );
+                    Self::undo_ban_probe_claim(rt, &lease_id);
+                }
+                return None;
+            }
+        }
+
+        if let Some(mut claim) = pool_probe_claim.take() {
+            claim.disarm();
+        }
+
+        Some(ReservedSlot {
+            lease_id,
+            node_key: node.node_key.clone(),
+            node_type: node.node_type,
+            node_id: node.node_id.clone(),
+            provider: node.provider,
+            effective_weight_tier,
+            sub_weight,
+            member_role: member.member_role,
+            is_ephemeral_probe: req.is_ephemeral_probe,
+            is_probe_one,
+            stood_in,
+            preserve_machine_home,
+            session_key: session_key.clone(),
+            parent_session_key: parent_key,
+            ancestors,
+            daily_account_key: reserved_daily_account,
+            account_key: reserved_account_key,
+            reserved_at_ms: now,
+        })
+    }
+
+    /// Releases the node slot of `lease_id`. `account_key` is the shared upstream account whose
+    /// `AccountConcurrency` slot was reserved with it; it is released here, and only here,
+    /// under the same `live_leases.remove` idempotency guard as the node counters, so no
+    /// release path can double-decrement or miss it. The account counter is touched only after
+    /// `NodeMutable` is dropped (lock order: account shard locks are never held under it).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rollback_node_slot_raw(
+        &self,
+        rt: &NodeRuntimeState,
+        lease_id: &LeaseId,
+        session_key: &ScopedSessionKey,
+        parent_session_key: Option<&ScopedSessionKey>,
+        is_ephemeral_probe: bool,
+        is_probe_one: bool,
+        account_key: Option<&CompactString>,
+    ) {
+        let mut st = rt.inner.lock();
+        if !st.live_leases.remove(lease_id) {
+            return;
+        }
+        st.in_flight = st.in_flight.saturating_sub(1);
+        rt.fast.dec_inflight();
+        st.committed_leases.remove(lease_id);
+        if is_probe_one {
+            st.probe_in_flight = false;
+        }
+        if !is_ephemeral_probe {
+            if let Some(cnt) = st.active_sessions.get_mut(session_key) {
+                if *cnt <= 1 {
+                    st.active_sessions.remove(session_key);
+                    st.active_session_machines.remove(session_key);
+                    if let Some(pk) = st.active_session_parents.remove(session_key) {
+                        if st.can_be_idle(session_key) {
+                            st.set_idle(session_key, true);
+                        }
+                        if let Some(count) = st.active_subagents.get_mut(&pk) {
+                            *count -= 1;
+                            if *count == 0 {
+                                st.active_subagents.remove(&pk);
+                            }
+                        }
+                    }
+                } else {
+                    *cnt -= 1;
+                }
+            }
+            if parent_session_key.is_none()
+                && let Some(cnt) = st.active_primary_sessions.get_mut(session_key)
+            {
+                if *cnt <= 1 {
+                    st.active_primary_sessions.remove(session_key);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+            st.end_root_turn(parent_session_key.unwrap_or(session_key));
+        }
+        st.sync_fast(&rt.fast);
+        drop(st);
+        if let Some(key) = account_key {
+            self.account_caps.release(key);
+        }
+    }
+
+    /// A reservation that never became a dispatched lease must not consume the half-open probe
+    /// turn (it would otherwise throttle the next probe by `BAN_PROBE_MIN_INTERVAL_MS`).
+    pub(super) fn undo_ban_probe_claim(rt: &NodeRuntimeState, lease_id: &LeaseId) {
+        let mut st = rt.inner.lock();
+        if st.ban_probe_lease.as_ref() == Some(lease_id) {
+            st.ban_probe_lease = None;
+            st.ban_last_probe_at_ms = 0;
+        }
+    }
+
+    pub(super) fn rollback_reserved_slot(&self, slot: &ReservedSlot) {
+        if let Some(acc_key) = slot.daily_account_key.as_deref() {
+            self.daily_ledger.rollback(acc_key, &slot.lease_id);
+        }
+        if let Some(rt) = self.nodes.get(&slot.node_key) {
+            self.rollback_node_slot_raw(
+                &rt,
+                &slot.lease_id,
+                &slot.session_key,
+                slot.parent_session_key.as_ref(),
+                slot.is_ephemeral_probe,
+                slot.is_probe_one,
+                slot.account_key.as_ref(),
+            );
+            Self::undo_ban_probe_claim(&rt, &slot.lease_id);
+        } else if let Some(key) = slot.account_key.as_ref() {
+            // Defensive: the node slot could not be rolled back without its runtime state, but
+            // the account reservation is engine-global and must never be left behind.
+            self.account_caps.release(key);
+        }
+        if let Some((_, permit)) = self.execution_permits.remove(&slot.lease_id) {
+            permit.release();
+        }
+        self.try_handoff_for_node(&slot.node_key);
+    }
+}
+
+struct PoolProbeClaimGuard {
+    slot: Option<Arc<AtomicU64>>,
+    prev: u64,
+    claimed: u64,
+    armed: bool,
+}
+
+impl PoolProbeClaimGuard {
+    fn noop() -> Self {
+        Self {
+            slot: None,
+            prev: 0,
+            claimed: 0,
+            armed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PoolProbeClaimGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Some(slot) = &self.slot {
+                let _ = slot.compare_exchange(
+                    self.claimed,
+                    self.prev,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+        }
+    }
+}

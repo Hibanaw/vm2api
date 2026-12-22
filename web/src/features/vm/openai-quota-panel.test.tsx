@@ -152,9 +152,11 @@ describe('openai-credits formatting and state', () => {
 describe('OpenaiQuotaPanel and OpenaiQuotaActions', () => {
   it('renders fresh positive credits separately from 0 reset vouchers with clarified button labels', () => {
     const panelHtml = renderToStaticMarkup(
-      <OpenaiQuotaPanel vm={makeVm()} u5={100} u7={16} now={NOW} />
+      <OpenaiQuotaPanel vm={makeVm()} now={NOW} />
     )
     expect(panelHtml).toContain('Codex 积分余额')
+    expect(panelHtml.match(/未探测/g)).toHaveLength(2)
+    expect(panelHtml).not.toContain('>0%<')
     expect(panelHtml).toContain('62,408.90 积分')
     expect(panelHtml).toContain('可用于续跑')
     expect(panelHtml).toContain('2 分钟前')
@@ -185,7 +187,7 @@ describe('OpenaiQuotaPanel and OpenaiQuotaActions', () => {
       },
     })
     const panelHtml = renderToStaticMarkup(
-      <OpenaiQuotaPanel vm={staleVm} u5={100} u7={16} now={NOW} />
+      <OpenaiQuotaPanel vm={staleVm} now={NOW} />
     )
     expect(panelHtml).toContain('62,408.90 积分')
     expect(panelHtml).toContain('余额待刷新（上次查询余额，待刷新）')
@@ -209,7 +211,7 @@ describe('OpenaiQuotaPanel and OpenaiQuotaActions', () => {
       },
     })
     const panelHtml = renderToStaticMarkup(
-      <OpenaiQuotaPanel vm={unlimitedVm} u5={100} u7={16} now={NOW} />
+      <OpenaiQuotaPanel vm={unlimitedVm} now={NOW} />
     )
     expect(panelHtml).toContain('无限')
     expect(panelHtml).toContain('可用于续跑')
@@ -280,8 +282,6 @@ describe('OpenAI 24h window rendering (#1744)', () => {
             ],
           },
         })}
-        u5={0}
-        u7={0}
         now={NOW}
       />
     )
@@ -299,5 +299,43 @@ describe('OpenAI 24h window rendering (#1744)', () => {
       ],
     })
     expect(msg).toContain('已刷新额度（24h 1%）')
+  })
+
+  it('renders only 7 天已用 in OpenaiQuotaPanel for weekly-only Codex accounts', () => {
+    const reset7d = new Date(NOW + 5 * 86_400_000).toISOString()
+    const html = renderToStaticMarkup(
+      <OpenaiQuotaPanel
+        vm={makeVm({
+          utilization_5h: null,
+          utilization_7d: 0.34,
+          reset_5h: undefined,
+          reset_7d: reset7d,
+          codex_usage: {
+            windows: [
+              {
+                id: '5h',
+                label: '5h',
+                used_percent: null,
+                window_minutes: 300,
+                reset_at: null,
+              },
+              {
+                id: '7d',
+                label: '7d',
+                used_percent: 34,
+                window_minutes: 10080,
+                reset_at: reset7d,
+              },
+            ],
+          },
+        })}
+        now={NOW}
+      />
+    )
+    expect(html).toContain('7 天已用')
+    expect(html).toContain('7d 重置')
+    expect(html).not.toContain('5 小时已用')
+    expect(html).not.toContain('5h 重置')
+    expect(html).not.toContain('未探测')
   })
 })

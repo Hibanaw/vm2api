@@ -102,7 +102,7 @@ INSTALLER=""
 TMP_INSTALLER=""
 if [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/install.sh" ]; then
   INSTALLER="${SCRIPT_DIR}/install.sh"
-elif [ -f "${INSTALL_DIR}/deploy/install.sh" ] && [ "$ACTION" != "auto" ] && grep -q 'db-migrate)' "${INSTALL_DIR}/deploy/install.sh" 2>/dev/null; then
+elif [ -f "${INSTALL_DIR}/deploy/install.sh" ] && [ "$ACTION" != "auto" ] && grep -q 'url_points_to_local_host' "${INSTALL_DIR}/deploy/install.sh" 2>/dev/null; then
   INSTALLER="${INSTALL_DIR}/deploy/install.sh"
 else
   TMP_INSTALLER="$(mktemp)"
@@ -152,8 +152,12 @@ read_env_driver() {
 
 # Auto-detect fresh PG install vs existing SQLite systemd/Docker migration vs existing PG upgrade
 env_driver="$(read_env_driver)"
+has_sqlite_db=0
+if [ -f "${INSTALL_DIR}/data/kin.db" ] || [ -f "${INSTALL_DIR}/.local/arm64/data/kin.db" ]; then
+  has_sqlite_db=1
+fi
 
-if [ -f "${INSTALL_DIR}/data/kin.db" ] && [ "$env_driver" != "postgres" ]; then
+if [ "$has_sqlite_db" = 1 ] && [ "$env_driver" != "postgres" ]; then
   if is_systemd_host; then
     exec bash "$INSTALLER" db-migrate "${PASS_ARGS[@]}"
   elif [ -f "${INSTALL_DIR}/docker-compose.yml" ]; then

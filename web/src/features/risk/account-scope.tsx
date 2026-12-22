@@ -6,16 +6,28 @@ import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { useServerDraft } from '@/hooks/use-server-draft'
-import { Button } from '@/components/ui/button'
 import {
   Collapsible,
   CollapsibleContent,
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
 import { Textarea } from '@/components/ui/textarea'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { SaveBar } from '@/features/settings/save-bar'
-import { Group } from './blocks'
-import { type AccountScope, scopeConfigured, scopeMatches } from './model'
+import {
+  COARSE_TARGET_CLASS,
+  Group,
+  linesOf,
+  LoadError,
+  LoadingPulse,
+  ResetButton,
+} from './blocks'
+import {
+  type AccountScope,
+  defaultScopeCopy,
+  scopeConfigured,
+  scopeMatches,
+} from './model'
 import { jevInterceptQueryOptions } from './queries'
 
 type Draft = {
@@ -28,13 +40,6 @@ function draftOf(data: JevInterceptConfig): Draft {
     account_platform_plans: data.account_platform_plans || [],
     account_ids: (data.account_ids || []).join('\n'),
   }
-}
-
-function linesOf(text: string) {
-  return text
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean)
 }
 
 function scopeOf(draft: Draft): AccountScope {
@@ -72,7 +77,8 @@ function Chip({
       aria-pressed={active}
       onClick={onToggle}
       className={cn(
-        'flex cursor-pointer items-baseline gap-1.5 rounded-lg border px-3 py-1.5 text-xs transition-colors duration-150',
+        'flex min-h-6 cursor-pointer items-baseline gap-1.5 rounded-lg border px-3 py-1.5 text-xs transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+        COARSE_TARGET_CLASS,
         active
           ? 'border-select-border bg-select-surface text-foreground'
           : 'border-border bg-card text-muted-foreground hover:border-select-border/60 hover:text-foreground'
@@ -86,7 +92,7 @@ function Chip({
 
 /**
  * 风控的账号范围，独立于当前关卡。按平台+套餐收窄，可收起。
- * 全空 = 所有账号都进关卡。指定账号和勾选是并集。
+ * 全空 = 只有 Anthropic 账号进关卡（另看两个平台开关）。指定账号和勾选是并集。
  */
 export function AccountScopeSettings({
   onDirtyChange,
@@ -97,6 +103,7 @@ export function AccountScopeSettings({
   const q = useQuery(jevInterceptQueryOptions())
   const [draft, setDraft] = useServerDraft(q.data, draftOf, scopeDiffers)
   const [open, setOpen] = useState(false)
+  const [clearConfirmOpen, setClearConfirmOpen] = useState(false)
 
   const saved = q.data ? draftOf(q.data) : null
   const current = draft ? scopeOf(draft) : null
@@ -124,26 +131,20 @@ export function AccountScopeSettings({
     onError: (error: Error) => toast.error(error.message),
   })
 
-  if (q.error) {
-    return (
-      <p
-        className='rounded-xl border px-4 py-3 text-sm text-destructive'
-        role='alert'
-      >
-        {(q.error as Error).message}
-      </p>
-    )
-  }
-  if (!draft || !current) {
-    return <div className='h-12 animate-pulse rounded-xl bg-muted/40' />
-  }
+  if (q.error) return <LoadError error={q.error} />
+  if (!draft || !current) return <LoadingPulse className='h-12 rounded-xl' />
 
   const inventory = q.data?.account_scope
   const accounts = inventory?.accounts || []
   const total = inventory?.accounts_total ?? accounts.length
   const options = inventory?.account_platform_plan_options || []
   const configured = scopeConfigured(current)
-  const matched = configured ? scopeMatches(current, accounts) : accounts
+  const effective = {
+    ...current,
+    openai_platform_enabled: q.data?.openai_platform_enabled,
+    google_platform_enabled: q.data?.google_platform_enabled,
+  }
+  const matched = scopeMatches(effective, accounts)
   const selectedLabels = options
     .filter((option) => draft.account_platform_plans.includes(option.id))
     .map((option) => option.label)
@@ -156,7 +157,7 @@ export function AccountScopeSettings({
       ]
         .filter(Boolean)
         .join(' · ')
-    : `全部账号 · ${total}`
+    : `${defaultScopeCopy(effective)} · 命中 ${matched.length}/${total}`
   const shown = open || dirty
 
   const toggle = (id: string) =>
@@ -191,11 +192,10 @@ export function AccountScopeSettings({
       </CollapsibleTrigger>
       <CollapsibleContent className='space-y-6 border-t px-4 py-4'>
         <p className='text-xs leading-5 text-muted-foreground'>
-          账号范围同时用于前置蒸馏、类别正则与
-          Jev，不跳过封禁、系统改写或禁用工具。 都不选 =
-          全部账号。指定账号和勾选取并集。只选 GPT 套餐时 Claude
-          照旧全进关卡；选了 Claude 套餐或指定了账号，才按槽位收窄 Claude。GPT
-          没设范围时仍看「OpenAI 平台」。
+          选定账号后才判断范围，对全部风控生效：封禁、拒答缓存、硬规则、限速、重复请求和
+          JEV。都不选 = 默认仅对 Anthropic（Claude）账号生效，OpenAI、Google
+          看各自的平台开关，第三方 API
+          渠道不检查；勾选套餐（或「全部」）或指定账号后仅命中的账号生效，两者取并集。范围外的账号不拦截，也不写入风控记录。
         </p>
 
         <Group
@@ -203,17 +203,11 @@ export function AccountScopeSettings({
           hint='数字是当前槽位数。同一套餐的不同写法合成一档，例如 Team 和 Business Premium 都是 Business。'
           action={
             draft.account_platform_plans.length ? (
-              <Button
-                type='button'
-                size='sm'
-                variant='ghost'
-                className='cursor-pointer text-xs'
-                onClick={() =>
-                  setDraft({ ...draft, account_platform_plans: [] })
-                }
-              >
-                清空
-              </Button>
+              <ResetButton
+                label='清空套餐选择'
+                className='text-xs'
+                onClick={() => setClearConfirmOpen(true)}
+              />
             ) : undefined
           }
         >
@@ -235,13 +229,13 @@ export function AccountScopeSettings({
 
         <Group
           title='指定账号'
-          hint='一行一个：槽位 id、邮箱或名称。留空即不按账号限制。'
+          hint='一行一个：槽位 id、账号 id、邮箱或名称，不区分大小写。第三方 API 渠道只能在这里指定。'
         >
           <Textarea
             aria-label='指定账号'
             rows={3}
             className='font-mono text-xs'
-            placeholder={'vm-02\naldanacharles9564@aol.com'}
+            placeholder={'vm-02\nuser@example.com'}
             value={draft.account_ids}
             onChange={(event) =>
               setDraft({ ...draft, account_ids: event.target.value })
@@ -253,7 +247,7 @@ export function AccountScopeSettings({
           <p className='font-medium'>
             {configured
               ? `当前范围命中 ${matched.length} / ${total} 个槽位`
-              : `当前范围：全部账号（${total} 个槽位）`}
+              : `${defaultScopeCopy(effective)}（${matched.length} / ${total} 个槽位）`}
           </p>
           {configured && !matched.length ? (
             <p className='text-[var(--status-caution)]'>
@@ -270,6 +264,20 @@ export function AccountScopeSettings({
           />
         ) : null}
       </CollapsibleContent>
+      <ConfirmDialog
+        open={clearConfirmOpen}
+        onOpenChange={setClearConfirmOpen}
+        title='清空所有套餐选择？'
+        desc='将取消当前勾选的平台与套餐范围（保存后生效）。'
+        confirmText='清空套餐选择'
+        cancelBtnText='取消'
+        destructive
+        isLoading={false}
+        handleConfirm={() => {
+          setDraft({ ...draft, account_platform_plans: [] })
+          setClearConfirmOpen(false)
+        }}
+      />
     </Collapsible>
   )
 }

@@ -2,13 +2,13 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type { Vm } from '@/types/panel-vm'
-import { Check } from 'lucide-react'
+import { Check, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { credTypeOf } from '@/lib/cred-type'
 import { importErrorMessage } from '@/lib/import-errors'
 import { cn } from '@/lib/utils'
-import { isCodexVm } from '@/lib/vm-kind'
+import { isCodexVm, isHostRuntimeVm } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import { ChoiceTiles, Segmented } from '@/components/choice-tiles'
 import { PlatformChip } from '@/components/platform-chip'
@@ -16,7 +16,11 @@ import { StatusMark } from '@/components/status-mark'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { proxyLabel } from '@/features/proxies/proxy-sort'
 import { routingQueryOptions } from '@/features/settings/queries'
-import { kernelProfile } from '@/features/vm/create-options'
+import {
+  CRAG_DEBIAN13_SLOT_NOTICE,
+  isCragDebian13Kernel,
+  kernelProfile,
+} from '@/features/vm/create-options'
 import {
   CreateVmForm,
   SpecSheet,
@@ -80,30 +84,41 @@ function bootstrapReason(bs: Bootstrap) {
   return map[reason] || `原因：${reason}`
 }
 
-function slotSpecRows(vm: Vm): SpecRow[] {
+export function slotSpecRows(vm: Vm): SpecRow[] {
   const runtime = runtimeTypeOf(vm)
+  const isHost = runtime === 'host'
   return [
     { label: '槽位', value: vm.name || vm.id },
     { label: '平台', value: <PlatformChip vm={vm} /> },
     {
       label: '形态',
-      value: runtime === 'kvm' ? '虚拟机 (KVM)' : '容器 (Docker)',
+      value: isHost
+        ? '宿主机服务（无容器 / KVM）'
+        : runtime === 'kvm'
+          ? '虚拟机 (KVM)'
+          : '容器 (Docker)',
     },
-    {
-      label: '系统',
-      value: kernelProfile(vm.kernel)?.name || vm.kernel || '—',
-    },
-    {
-      label: '规格',
-      value: vm.machine
-        ? machineLine(
-            runtime,
-            vm.machine.memory,
-            vm.machine.vcpus,
-            vm.machine.disk_gb
-          )
-        : '—',
-    },
+    ...(!isHost
+      ? [
+          {
+            label: '系统',
+            value: isCragDebian13Kernel(vm.kernel)
+              ? `${kernelProfile(vm.kernel)?.name || vm.kernel}（占用 CRAG 槽位）`
+              : kernelProfile(vm.kernel)?.name || vm.kernel || '—',
+          },
+          {
+            label: '规格',
+            value: vm.machine
+              ? machineLine(
+                  runtime,
+                  vm.machine.memory,
+                  vm.machine.vcpus,
+                  vm.machine.disk_gb
+                )
+              : '—',
+          },
+        ]
+      : []),
     { label: '放置', value: <NodeChip nodeId={vm.node_id} /> },
     {
       label: '出口',
@@ -198,7 +213,7 @@ function Stepper({
           </>
         )
         const cls = cn(
-          'flex min-w-0 items-start gap-2.5 rounded-md text-left',
+          'relative flex min-h-6 min-w-0 items-start gap-2.5 rounded-md text-left pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2',
           layout === 'rail' && 'w-full py-2',
           canGo && 'hover:[&>span:last-child>span:first-child]:text-foreground'
         )
@@ -268,7 +283,7 @@ function Step({
         >
           {done && !cur ? <Check className='size-3' strokeWidth={3} /> : n}
         </span>
-        <h3
+        <h2
           id={`onboard-step-${n}`}
           className={cn(
             'text-base',
@@ -278,7 +293,7 @@ function Step({
           )}
         >
           {title}
-        </h3>
+        </h2>
       </div>
       {lead ? (
         <p className='mb-4 ml-[30px] max-w-[60ch] text-xs leading-relaxed text-muted-foreground'>
@@ -298,17 +313,28 @@ function SlotReceipt({ vm, onChange }: { vm: Vm; onChange?: () => void }) {
       <PlatformChip vm={vm} />
       <RuntimeChip vm={vm} />
       <NodeChip nodeId={vm.node_id} />
-      <span className='text-xs text-muted-foreground'>
-        {kernelProfile(vm.kernel)?.name || vm.kernel}
-      </span>
+      {!isHostRuntimeVm(vm) && vm.kernel ? (
+        <span className='text-xs text-muted-foreground'>
+          {kernelProfile(vm.kernel)?.name || vm.kernel}
+        </span>
+      ) : null}
+      {!isHostRuntimeVm(vm) && isCragDebian13Kernel(vm.kernel) ? (
+        <span
+          className='text-xs text-[color:var(--status-caution)]'
+          title={CRAG_DEBIAN13_SLOT_NOTICE}
+        >
+          使用会占用 CRAG 槽位
+        </span>
+      ) : null}
       {onChange ? (
         <Button
           size='sm'
           variant='ghost'
-          className='ms-auto h-7 px-2 text-xs'
+          className='ms-auto px-2 text-xs'
           onClick={onChange}
         >
-          换一台
+          <RefreshCw className='size-3.5' aria-hidden='true' />
+          更换槽位
         </Button>
       ) : null}
     </div>
@@ -369,7 +395,7 @@ export function OnboardFlow() {
   const boot = useQuery(
     officialCcBootstrapQueryOptions(
       activeId,
-      !!activeId && !!current?.has_token
+      !!activeId && !!current?.has_token && !isCodexVm(current)
     )
   )
   const bootStatus = boot.data?.status || null
@@ -538,7 +564,7 @@ export function OnboardFlow() {
             current
               ? undefined
               : source === 'new'
-                ? '新建一台空槽：定平台、形态、系统与规格。账号在后面两步再接。'
+                ? '新建一台空槽：定平台与运行形态（GPT 默认宿主机服务，无需容器 / KVM）。账号在后面两步再接。'
                 : '只列出还没有账号的槽。'
           }
         >
@@ -590,8 +616,13 @@ export function OnboardFlow() {
                       </span>
                     ),
                     detail: [
-                      kernelProfile(vm.kernel)?.name || vm.kernel,
-                      vm.machine
+                      isHostRuntimeVm(vm)
+                        ? '宿主机服务（无容器 / KVM）'
+                        : kernelProfile(vm.kernel)?.name || vm.kernel,
+                      !isHostRuntimeVm(vm) && isCragDebian13Kernel(vm.kernel)
+                        ? '使用会占用 CRAG 槽位'
+                        : null,
+                      !isHostRuntimeVm(vm) && vm.machine
                         ? machineLine(
                             runtimeTypeOf(vm),
                             vm.machine.memory,
@@ -714,7 +745,9 @@ export function OnboardFlow() {
 
               {isCodexVm(pinned) ? (
                 <p className='text-xs text-muted-foreground'>
-                  GPT 槽不跑 Claude 官方初装。
+                  {isHostRuntimeVm(pinned)
+                    ? 'GPT 宿主机服务槽无需容器 / KVM，也不跑 Claude 官方初装。'
+                    : 'GPT 槽不跑 Claude 官方初装。'}
                 </p>
               ) : credType === 'oauth' ? (
                 <div className='space-y-2 rounded-lg border p-3'>
@@ -800,9 +833,9 @@ export function OnboardFlow() {
         />
         {sheetRows ? (
           <div className='space-y-3 border-t pt-5'>
-            <h4 className='text-xs font-medium text-muted-foreground'>
+            <h2 className='text-xs font-medium text-muted-foreground'>
               {current ? '这台槽' : '将要创建'}
-            </h4>
+            </h2>
             <SpecSheet rows={sheetRows} />
           </div>
         ) : null}

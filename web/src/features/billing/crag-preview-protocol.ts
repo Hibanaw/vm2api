@@ -1,6 +1,7 @@
 import {
   copyDefaults,
   type CommerceRules,
+  type CragProduct,
   type DraftPlan,
   type CopyKey,
   type Presentation,
@@ -15,6 +16,7 @@ export type PreviewDraft = {
 export type DraftMessage = {
   type: 'crag-preview:draft'
   draft: PreviewDraft
+  product?: CragProduct
   selected?: string | null
   theme: 'light' | 'dark'
   edit: boolean
@@ -26,6 +28,11 @@ export type PreviewEdit =
   | {
       target: 'plan'
       sku: string
+      field: 'name' | 'description'
+      value: string
+    }
+  | {
+      target: 'access_pass'
       field: 'name' | 'description'
       value: string
     }
@@ -77,6 +84,18 @@ function validPlan(value: unknown): value is DraftPlan {
   )
 }
 
+function validAccessPass(value: unknown): boolean {
+  if (!record(value)) return false
+  return (
+    typeof value.enabled === 'boolean' &&
+    integer(value.amount_minor, 1) &&
+    integer(value.bonus_slots, 0) &&
+    integer(value.bonus_days, 1) &&
+    (value.name === undefined || text(value.name, 120)) &&
+    (value.description === undefined || text(value.description, 500))
+  )
+}
+
 function validCommerce(value: unknown): value is CommerceRules {
   if (!record(value)) return false
   return (
@@ -91,7 +110,8 @@ function validCommerce(value: unknown): value is CommerceRules {
     (value.custom_enabled === undefined ||
       typeof value.custom_enabled === 'boolean') &&
     (value.custom_renewable === undefined ||
-      typeof value.custom_renewable === 'boolean')
+      typeof value.custom_renewable === 'boolean') &&
+    (value.access_pass === undefined || validAccessPass(value.access_pass))
   )
 }
 
@@ -129,6 +149,9 @@ export function parseDraftMessage(data: unknown): DraftMessage | null {
     (draft.commerce != null && !validCommerce(draft.commerce)) ||
     (draft.presentation != null && !validPresentation(draft.presentation)) ||
     (data.theme !== 'light' && data.theme !== 'dark') ||
+    (data.product !== undefined &&
+      data.product !== 'crag-v2' &&
+      data.product !== 'craggemini') ||
     typeof data.edit !== 'boolean' ||
     (data.seq !== undefined && !integer(data.seq)) ||
     (data.selected != null && !text(data.selected, 128))

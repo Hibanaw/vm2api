@@ -1,6 +1,22 @@
 import type { NodePreflight, PreflightCheck } from '@/types/panel-cluster'
-import type { VmRoutingConfig } from '@/types/panel-routing'
+import type {
+  ComputerOsOption,
+  VmDefaultDataplane,
+  VmDefaultPlatform,
+  VmRoutingConfig,
+} from '@/types/panel-routing'
 import type { KvmProbe, RuntimeType, Vm } from '@/types/panel-vm'
+import {
+  KERNELS,
+  VM_LOCALES,
+  VM_REGION_AUTO,
+  VM_REGIONS,
+  isCragDebian13Kernel,
+} from '@/features/vm/create-options'
+
+export const VM_KERNEL_OPTIONS = KERNELS.map((k) => k.id)
+export const VM_REGION_OPTIONS = VM_REGIONS.map(([id]) => id)
+export const VM_LOCALE_OPTIONS = VM_LOCALES.map(([id]) => id)
 
 export const VM_MEMORY_OPTIONS = [
   '256m',
@@ -8,6 +24,7 @@ export const VM_MEMORY_OPTIONS = [
   '1g',
   '1536m',
   '2g',
+  '3g',
   '4g',
   '8g',
   '16g',
@@ -21,6 +38,7 @@ export const VM_MEMORY_LABELS: Record<VmMemoryOption, string> = {
   '1g': '1 GB',
   '1536m': '1.5 GB',
   '2g': '2 GB',
+  '3g': '3 GB',
   '4g': '4 GB',
   '8g': '8 GB',
   '16g': '16 GB',
@@ -48,7 +66,7 @@ export const VM_CPU_MODEL_LABELS: Record<VmCpuModel, string> = {
 
 export const VM_VCPU_MIN = 1
 export const VM_VCPU_MAX = 16
-export const VM_DISK_GB_MIN = 10
+export const VM_DISK_GB_MIN = 1
 export const VM_DISK_GB_MAX = 200
 export const VM_VCPU_OPTIONS = Array.from(
   { length: VM_VCPU_MAX - VM_VCPU_MIN + 1 },
@@ -59,11 +77,19 @@ export const MAC_OUI_RE = /^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){2}$/
 
 export const TCG_WARNING = '当前为 TCG 软件模拟，速度很慢，仅供测试。'
 
+export const DEFAULT_COMPUTER_OS: ComputerOsOption = 'macos'
+
 export const VM_CONFIG_DEFAULTS: VmRoutingConfig = {
+  default_platform: 'anthropic',
+  default_dataplane: 'wrap',
   default_runtime: 'docker',
+  default_computer_os: DEFAULT_COMPUTER_OS,
+  default_kernel: KERNELS[0].id,
+  default_region: VM_REGION_AUTO,
+  default_locale: VM_LOCALES[0][0],
   memory: '512m',
   vcpus: 2,
-  disk_gb: 20,
+  disk_gb: 1,
   cpu_model: 'host',
   smbios: {
     manufacturer: 'Dell Inc.',
@@ -76,7 +102,54 @@ export const VM_CONFIG_DEFAULTS: VmRoutingConfig = {
 }
 
 export function isRuntimeType(value: unknown): value is RuntimeType {
-  return value === 'docker' || value === 'kvm'
+  return value === 'host' || value === 'docker' || value === 'kvm'
+}
+
+/** `macos` / `linux` / `windows` / `auto`，别名 `darwin`、`win32`；非法为 null。对齐后端 `normalize_computer_os`。 */
+export function normalizeComputerOs(value: unknown): ComputerOsOption | null {
+  if (typeof value !== 'string') return null
+  switch (value.trim().toLowerCase()) {
+    case 'macos':
+    case 'darwin':
+      return 'macos'
+    case 'linux':
+      return 'linux'
+    case 'windows':
+    case 'win32':
+      return 'windows'
+    case 'auto':
+      return 'auto'
+    default:
+      return null
+  }
+}
+
+export function isDefaultPlatform(value: unknown): value is VmDefaultPlatform {
+  return value === 'anthropic' || value === 'openai'
+}
+
+export function isDefaultDataplane(
+  value: unknown
+): value is VmDefaultDataplane {
+  return value === 'wrap' || value === 'crag'
+}
+
+function normalizeKernelId(value: unknown): string {
+  if (typeof value !== 'string') return ''
+  const raw = value.trim()
+  return raw === 'debian-13' ? 'crag-debian13' : raw
+}
+
+export function isDefaultKernel(value: unknown): value is string {
+  return VM_KERNEL_OPTIONS.includes(normalizeKernelId(value))
+}
+
+export function isDefaultRegion(value: unknown): value is string {
+  return typeof value === 'string' && VM_REGION_OPTIONS.includes(value.trim())
+}
+
+export function isDefaultLocale(value: unknown): value is string {
+  return typeof value === 'string' && VM_LOCALE_OPTIONS.includes(value.trim())
 }
 
 export function isMemoryOption(value: unknown): value is VmMemoryOption {
@@ -117,10 +190,46 @@ function textOf(value: unknown, fallback: string): string {
 export function normalizeVmConfig(raw: unknown): VmRoutingConfig {
   const src = asRecord(raw) || {}
   const smbios = asRecord(src.smbios) || {}
+  const default_platform: VmDefaultPlatform = isDefaultPlatform(
+    src.default_platform
+  )
+    ? src.default_platform
+    : VM_CONFIG_DEFAULTS.default_platform
+  const parsedKernel = isDefaultKernel(src.default_kernel)
+    ? normalizeKernelId(src.default_kernel)
+    : VM_CONFIG_DEFAULTS.default_kernel
+  const default_kernel =
+    default_platform === 'openai' && isCragDebian13Kernel(parsedKernel)
+      ? VM_CONFIG_DEFAULTS.default_kernel
+      : parsedKernel
+  const rawDataplane: VmDefaultDataplane = isDefaultDataplane(
+    src.default_dataplane
+  )
+    ? src.default_dataplane
+    : VM_CONFIG_DEFAULTS.default_dataplane
+  const default_dataplane: VmDefaultDataplane =
+    default_platform === 'openai'
+      ? 'wrap'
+      : isCragDebian13Kernel(default_kernel)
+        ? 'crag'
+        : rawDataplane
+  const default_region = isDefaultRegion(src.default_region)
+    ? String(src.default_region).trim()
+    : VM_CONFIG_DEFAULTS.default_region
+  const default_locale = isDefaultLocale(src.default_locale)
+    ? String(src.default_locale).trim()
+    : VM_CONFIG_DEFAULTS.default_locale
   return {
+    default_platform,
+    default_dataplane,
     default_runtime: isRuntimeType(src.default_runtime)
       ? src.default_runtime
       : VM_CONFIG_DEFAULTS.default_runtime,
+    default_computer_os:
+      normalizeComputerOs(src.default_computer_os) ?? DEFAULT_COMPUTER_OS,
+    default_kernel,
+    default_region,
+    default_locale,
     memory: isMemoryOption(src.memory) ? src.memory : VM_CONFIG_DEFAULTS.memory,
     vcpus: intInRange(
       src.vcpus,
@@ -152,7 +261,18 @@ export function normalizeVmConfig(raw: unknown): VmRoutingConfig {
 }
 
 export type VmConfigField =
-  'default_runtime' | 'memory' | 'vcpus' | 'disk_gb' | 'cpu_model' | 'mac_oui'
+  | 'default_platform'
+  | 'default_dataplane'
+  | 'default_runtime'
+  | 'default_computer_os'
+  | 'default_kernel'
+  | 'default_region'
+  | 'default_locale'
+  | 'memory'
+  | 'vcpus'
+  | 'disk_gb'
+  | 'cpu_model'
+  | 'mac_oui'
 
 export type VmConfigFieldErrors = Partial<Record<VmConfigField, string>>
 
@@ -160,8 +280,44 @@ export type VmConfigFieldErrors = Partial<Record<VmConfigField, string>>
 export function vmConfigFieldErrors(raw: unknown): VmConfigFieldErrors {
   const src = asRecord(raw) || {}
   const errors: VmConfigFieldErrors = {}
+  if (
+    src.default_platform != null &&
+    !isDefaultPlatform(src.default_platform)
+  ) {
+    errors.default_platform = '默认平台须为 Claude 或 GPT'
+  }
+  if (
+    src.default_dataplane != null &&
+    !isDefaultDataplane(src.default_dataplane)
+  ) {
+    errors.default_dataplane = '默认推理内核须为 cli-node 或 CRAG'
+  }
+  if (src.default_kernel != null && !isDefaultKernel(src.default_kernel)) {
+    errors.default_kernel = '默认系统不在允许列表'
+  }
+  if (src.default_region != null && !isDefaultRegion(src.default_region)) {
+    errors.default_region = '默认区域不在允许列表'
+  }
+  if (src.default_locale != null && !isDefaultLocale(src.default_locale)) {
+    errors.default_locale = '默认语言不在允许列表'
+  }
+  if (src.default_platform === 'openai' && src.default_dataplane === 'crag') {
+    errors.default_dataplane = 'GPT 平台不支持 CRAG 推理内核'
+  }
+  if (
+    src.default_platform === 'openai' &&
+    isCragDebian13Kernel(String(src.default_kernel || ''))
+  ) {
+    errors.default_kernel = 'CRAG Debian 13 仅支持 Claude / CRAG 槽位'
+  }
   if (src.default_runtime != null && !isRuntimeType(src.default_runtime)) {
     errors.default_runtime = '默认形态须为容器或虚拟机'
+  }
+  if (
+    src.default_computer_os != null &&
+    normalizeComputerOs(src.default_computer_os) == null
+  ) {
+    errors.default_computer_os = '必须是 macos、linux、windows 或 auto'
   }
   if (src.memory != null && !isMemoryOption(src.memory)) {
     errors.memory = `内存须为 ${VM_MEMORY_OPTIONS.join(' / ')}`
@@ -202,20 +358,23 @@ export function validateVmConfigPatch(
 
 export type CreateMachinePayload = {
   runtime_type: RuntimeType
-  machine: { memory: string; vcpus?: number; disk_gb?: number }
+  machine?: { memory: string; vcpus?: number; disk_gb?: number }
 }
 
-/** 创建槽位提交体：内存始终发送；vCPU / 磁盘只在 KVM 时发送。 */
+/** 创建槽位提交体：宿主机 `host` 不发送容器/KVM 规格；容器发送内存；KVM 发送内存 + vCPU + 磁盘。 */
 export function createMachinePayload(input: {
   runtimeType: RuntimeType
   memory: string
   vcpus: number
   diskGb: number
 }): CreateMachinePayload {
+  if (input.runtimeType === 'host') {
+    return { runtime_type: 'host' }
+  }
   const memory = isMemoryOption(input.memory)
     ? input.memory
     : VM_CONFIG_DEFAULTS.memory
-  const machine: CreateMachinePayload['machine'] = { memory }
+  const machine: NonNullable<CreateMachinePayload['machine']> = { memory }
   if (input.runtimeType === 'kvm') {
     machine.vcpus = intInRange(
       input.vcpus,
@@ -234,12 +393,24 @@ export function createMachinePayload(input: {
 }
 
 export function runtimeTypeOf(
-  vm: Pick<Vm, 'runtime_type'> | null | undefined
+  vm: Pick<Vm, 'runtime_type' | 'runtime'> | null | undefined
 ): RuntimeType {
-  return vm?.runtime_type === 'kvm' ? 'kvm' : 'docker'
+  const raw = String(
+    (vm?.runtime as { type?: unknown } | undefined)?.type ||
+      vm?.runtime_type ||
+      ''
+  )
+    .trim()
+    .toLowerCase()
+  if (raw === 'host') return 'host'
+  if (raw === 'kvm' || raw === 'qemu') return 'kvm'
+  return 'docker'
 }
 
-export function runtimeTypeLabel(type: RuntimeType): '容器' | 'KVM' {
+export function runtimeTypeLabel(
+  type: RuntimeType
+): '宿主机 Rust 内核' | '容器' | 'KVM' {
+  if (type === 'host') return '宿主机 Rust 内核'
   return type === 'kvm' ? 'KVM' : '容器'
 }
 

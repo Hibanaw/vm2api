@@ -1,8 +1,17 @@
 # 实验性 Linux ARM64 控制平面部署
 
-此方案在 ARM64 主机上原生运行 vm2api 控制平面，并通过 QEMU 运行现有
-`linux/amd64` slot。可以直接使用发布的 ARM64 镜像，也可以从当前源码
-checkout 本机构建。
+ARM64 主机原生运行 vm2api 控制平面和本机 Docker CRAG 6.x 槽位。可以使用发布的
+ARM64 镜像，也可以从源码本机构建。
+
+本机 CRAG 需要 `crag-v2-licensed-arm64.tar.gz` 和 `-arm64` 后缀的 Ubuntu、Debian
+或 Fedora 槽位镜像。旧版本缺包时，控制面仍可启动。在「内核」页选择提供 Linux ARM64
+原生包的版本，拉取后为已有槽位重新安装 CRAG。Arch Linux 基础镜像仅支持 amd64。
+KVM 和远程 amd64 节点仍需各自的 amd64 载荷。
+
+发布时先将 `crag_release` 和 amd64 条目对齐到目标版本，再用
+`node scripts/fetch-payload.mjs --pin-crag-arm64 DIR` 导入同一版本的 `package-linux.sh`
+输出目录。脚本按 `SHA256SUMS-arm64` 和 `manifest.json` 校验归档与独立附件，
+将独立附件钉在 `share/crag/kernels/v2/arm64/`。用 `--crag-arch all` 下载或暂存两套附件。
 
 ## 发布物与命名
 
@@ -18,25 +27,21 @@ checkout 本机构建。
 `no matching manifest`，须改拉 `vX.Y.Z-arm64`（一键脚本和面板本来就固定写该
 单架构 tag，不受影响）。
 
-无后缀附件保持 linux amd64，已部署的面板按原名下载 kernel / CLI。slot 内
-kernel、OAuth 和控制面造机服务 `kin-computer` 仍使用 amd64/QEMU。本机 Docker
-Claude 推理 CLI 使用镜像内单独构建的 ARM64 overlay；远程节点保持 amd64 发布物。
-控制面 Go helper 也有原生 ARM64 版本，详见文末 Native CLI 小节。
+无后缀附件保持 linux amd64。标准内核、OAuth 和控制面造机服务 `kin-computer` 使用
+amd64/QEMU。本机 Docker CRAG 使用包内的 ARM64 Claude Code，wrap 使用 ARM64 overlay。
+控制面 Go 基础设施（`kin-worker`、`kin-egress`）与过渡辅助（`kin-api-kernel`、`kin-redact`）也有原生 ARM64 版本，详见文末 Native CLI 小节。
 
 版本参数可带架构后缀：`v1.2.3`、`v1.2.3-arm64`、`v1.2.3-aarch64` 都解析为
 版本 `v1.2.3`；后缀只用于核对，与宿主架构不一致时一键脚本和面板都会拒绝。
 一键脚本和面板在 ARM64 上写入 `VM2API_IMAGE_TAG=vX.Y.Z-arm64`，固定单架构
-控制面镜像；一键脚本运行 Compose 时忽略宿主的 `DOCKER_DEFAULT_PLATFORM`
-（槽位平台由控制面镜像自己设为 `linux/amd64`）。手动在设置了
+控制面镜像。一键脚本运行 Compose 时忽略宿主的 `DOCKER_DEFAULT_PLATFORM`。手动在设置了
 `DOCKER_DEFAULT_PLATFORM=linux/amd64` 的 shell 里运行 Compose 会报平台不匹配，
 不会改用 amd64 控制面。amd64 仍写不带后缀的多架构 tag，与已有安装一致。
 
 ## 支持范围与已验证情况
 
 控制镜像中的 Node.js 22、Python、iptables、Docker 27 CLI，以及静态 Go
-worker 和 egress 二进制均为 ARM64。已有 Rust kernels、OAuth 和 CLI 预编译
-资产默认仍为 amd64；本机 Docker 推理 CLI 由 ARM64 overlay 替代，其他部分由 QEMU
-执行。slot 默认平台仍是 `linux/amd64`。
+worker 和 egress 二进制均为 ARM64。本机 Docker CRAG 显式使用 `linux/arm64`。
 构建从固定的 Ubuntu 24.04 amd64 stage 只提取 x86 payload 实际加载的 9 个库
 （glibc 2.39 的 `ld-linux-x86-64.so.2`、`libc`、`libm`、`libdl`、`libpthread`、`librt`，
 以及 `libgcc_s`、`libstdc++`、`libz`），约 6M，取代原先整个 48M 的
@@ -182,8 +187,7 @@ docker compose up -d vm2api
 
 override 的默认本地镜像是 `vm2api-arm64-control:local`，可通过
 `VM2API_ARM64_IMAGE` 改名。Compose 使用 `deploy/Dockerfile.arm64-control`
-构建 `linux/arm64` 控制镜像；`DOCKER_DEFAULT_PLATFORM=linux/amd64` 用于
-控制平面启动的 slot。amd64 集群资产置于 `/opt/vm2api/cluster-bin-amd64`。
+构建 `linux/arm64` 控制镜像。amd64 集群资产置于 `/opt/vm2api/cluster-bin-amd64`。
 
 源码构建的持久目录位于仓库下的 `.local/arm64/`（一键镜像安装与 x86 相同，
 在安装目录的 `vms/`、`data/` 等）：
@@ -224,7 +228,9 @@ checkout 中进行；有本地修改时先审查并保留这些修改。
 ```sh
 git pull --ff-only
 docker compose build vm2api
-docker compose up -d --no-deps vm2api
+# 若仍在 SQLite（.local/arm64/data/kin.db），先执行迁移再拉起 PG18 + Redis 8：
+# sudo bash deploy/replace-db-to-pg.sh --dir "$PWD"
+docker compose up -d postgres redis vm2api
 ```
 
 更新保留原有挂载目录与密钥。完成后重复状态检查及之前成功的实际请求。
@@ -245,10 +251,7 @@ QEMU 准备失败时先阅读脚本错误，再运行 `--check` 核对恢复后�
 
 ## Native CLI for local ARM64 Docker slots
 
-The ARM control image now builds a native CLI overlay. The Rust kernel and
-OAuth/cc-node payloads remain amd64/QEMU; only the long-lived inference CLI
-runs on native ARM64 Bun. This avoids a reproducible `native stdin write
-blocked for 10s` failure while sending large frames to the emulated CLI.
+The ARM control image now builds a native CLI overlay (`kin-api-kernel`, `kin-redact` transitional Go helpers, and Rust `kin-scheduler` / `kin-gateway` are also compiled natively for ARM64, alongside retained `worker/` Go infrastructure `kin-worker`/`kin-egress`; legacy `kin-proto-front` has been removed, and `deploy/Dockerfile.arm64-control` fetches payloads with `--skip-os`). The Rust kernel (`kin-kernel`, `kin-codex-kernel` `0.4.10`) and OAuth/computer payloads remain amd64/QEMU (`cc-node` is retired in v1.5); only the long-lived inference CLI runs on native ARM64 Bun. This avoids a reproducible `native stdin write blocked for 10s` failure while sending large frames to the emulated CLI.
 
 `deploy/arm64-cli.json` pins the existing CLI, its embedded JavaScript, Bun
 and the unpacking tool by SHA-256. `deploy/build-native-cli.py` extracts only

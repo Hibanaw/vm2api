@@ -2,6 +2,7 @@ import { queryOptions } from '@tanstack/react-query'
 import { ApiError, api, isApiError } from '@/lib/api'
 
 const ROOT = '/api/panel/gemini/maintenance'
+const MAINTENANCE_STATUS_TIMEOUT_MS = 15_000
 
 export const GEMINI_LOCAL_PREPARE_COMMAND =
   'sudo bash /opt/vm2api/deploy/install.sh prepare-gemini --dir /opt/vm2api'
@@ -14,10 +15,14 @@ export const geminiCheckLabels: Record<string, string> = {
   systemd: 'systemd 服务管理',
   runtime_service: 'Gemini 运行服务',
   maintenance: '维护状态完整性',
+  host_bundle: '宿主维护组件版本',
   signed_payload: 'CRAGGemini 签名载荷',
+  agy_patch: 'Antigravity CLI 资格补丁',
+  agy_version: 'Antigravity CLI 版本',
   pinned_egress: '固定出口代理（kin-egress）',
   runtime_tools: '运行工具依赖',
   ipv4_forwarding: 'IPv4 转发',
+  sandbox: '非特权沙箱（bwrap / AppArmor）',
   google_qualification: 'Google 账号资格与真实推理',
   runtime: '运行环境',
 }
@@ -40,11 +45,14 @@ export const geminiPhaseLabels: Record<string, string> = {
   diagnosing: '诊断宿主',
   fetching: '下载签名载荷',
   preparing_runtime: '准备运行文件',
+  draining: '排空在途请求（宽限等待）',
+  interrupting: '超时强制中断在途任务',
   restoring: '恢复未完成的维护',
   downloading: '下载签名载荷',
   verifying: '验证载荷',
   applying: '应用变更',
   starting: '启动 Gemini 服务',
+  verifying_health: '验证宿主服务健康',
   installing: '安装运行环境',
   restarting: '重启 Gemini 服务',
   completed: '执行完成',
@@ -79,6 +87,10 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
   gemini_maintenance_unsupported_media_type: '维护请求格式不受支持',
   gemini_maintenance_snapshot_too_large: '维护状态快照超出大小限制',
   gemini_maintenance_failed: '宿主机维护操作失败',
+  gemini_purchase_required:
+    '请先购买或兑换有效的 CRAGGemini 宿主机订阅后再下载或更新',
+  gemini_maintenance_download_unavailable:
+    '云端下载授权服务暂不可用，请稍后重试',
   gemini_maintenance_operation_failed: '宿主机执行维护操作时出错',
   gemini_maintenance_systemd_unavailable:
     '宿主机 systemd 不可用，无法管理 Gemini 服务',
@@ -86,8 +98,17 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
     'Gemini 运行服务（vm2api-gemini.service）当前未运行',
   gemini_maintenance_service_start_failed:
     'Gemini 服务启动失败，已自动恢复原版本',
+  gemini_maintenance_service_health_failed:
+    'Gemini 服务重启后健康探针未通过，已自动原子回滚到上一版本',
+  gemini_maintenance_rollback_failed:
+    'Gemini 服务启动失败且自动回滚未能恢复，请登录宿主机排查服务日志',
+  gemini_maintenance_draining: 'Gemini 宿主服务正在维护排空并重启，请稍后重试',
   gemini_maintenance_incomplete:
     '检测到上次未完成的维护事务，请执行「修复安装」或「恢复推理环境」',
+  gemini_host_bundle_outdated:
+    '宿主机 Gemini 维护与运行脚本版本落后于控制面，同步前不能安装、修复或更新 CRAGGemini；请到「设置 → Gemini 维护」复制宿主同步命令（更新 install.sh 后执行 prepare-gemini）',
+  gemini_maintenance_bundle_outdated:
+    '宿主机 Gemini 维护与运行脚本版本落后于控制面，请在宿主机执行单组件升级（prepare-gemini）',
   gemini_maintenance_lock_invalid:
     '维护锁文件属主或权限异常，请联系宿主机管理员修复',
   gemini_maintenance_journal_invalid: '维护事务日志损坏，请由宿主机管理员核查',
@@ -96,8 +117,33 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
     '固定出口（kin-egress）文件缺失或校验不通过',
   gemini_maintenance_egress_pin_mismatch:
     '宿主 kin-egress 摘要与发行清单不一致，请先更新控制面与宿主维护服务',
+  gemini_maintenance_agy_missing:
+    '缺少 Antigravity CLI（agy）或不可执行，请执行「修复安装」',
+  gemini_maintenance_agy_unsupported:
+    '当前 Antigravity CLI（agy）不是已验证的版本，请在宿主机运行 prepare-gemini，将自动换为已验证版本',
+  gemini_maintenance_agy_patch_missing:
+    '检测到 Antigravity CLI（agy）尚未应用资格补丁，请执行「修复安装」或在宿主机运行 prepare-gemini 自动补丁',
+  gemini_maintenance_agy_patch_unknown:
+    '无法识别当前 Antigravity CLI（agy）的资格补丁签名（可能版本不匹配），未修改二进制文件',
+  gemini_maintenance_agy_patch_unverified:
+    '尚未完成 Antigravity CLI（agy）资格补丁检查',
+  gemini_maintenance_agy_patch_failed:
+    '应用 Antigravity CLI（agy）资格补丁失败，原文件未改动',
   gemini_maintenance_ipv4_forwarding_disabled:
     '宿主机未开启 IPv4 转发（net.ipv4.ip_forward=0）',
+  gemini_sandbox_apparmor_restricted:
+    '宿主机 AppArmor 限制了非特权 user namespace，导致 Gemini 沙箱无法启动；请执行「修复安装」或在宿主机运行 prepare-gemini',
+  gemini_sandbox_unavailable:
+    '宿主机非特权沙箱（bwrap）不可用，请检查宿主机 bubblewrap、内核 userns 配置与服务日志',
+  gemini_maintenance_sandbox_unverified: '尚未完成非特权沙箱（bwrap）实测检查',
+  gemini_maintenance_apparmor_unavailable:
+    '宿主机启用了 AppArmor userns 限制，但缺少 apparmor_parser、ABI 4.0 或 apparmor.service 未加载',
+  gemini_maintenance_apparmor_policy_conflict:
+    '检测到非 vm2api 托管的 /etc/apparmor.d/vm2api-gemini 策略或符号链接，拒绝覆盖',
+  gemini_maintenance_apparmor_load_failed:
+    '加载 vm2api-gemini AppArmor 策略失败，请检查宿主机 AppArmor 状态与日志',
+  gemini_maintenance_apparmor_load_failed_timeout:
+    '加载 vm2api-gemini AppArmor 策略超时，请检查宿主机 AppArmor 状态与日志',
   gemini_maintenance_google_not_tested:
     '本地自检不含 Google 账号资格与真实推理，请在下方手动试聊验证',
   gemini_oauth_tools_missing:
@@ -110,7 +156,7 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
   gemini_maintenance_repair_release_unknown:
     '无法识别当前已安装载荷对应的发行版本',
   gemini_maintenance_fetch_failed:
-    '下载 CRAGGemini 签名载荷失败，请检查宿主机网络与 GitHub 连通性后重试',
+    '下载 CRAGGemini 签名载荷失败，请检查宿主机网络、分发服务连通性与维护组件完整性后重试',
   gemini_maintenance_payload_invalid:
     'CRAGGemini 签名载荷校验失败，原版本未改动',
   gemini_maintenance_payload_incomplete: 'CRAGGemini 签名载荷文件不完整',
@@ -211,7 +257,7 @@ export function classifyMaintenanceSubmitError(
       title: `任务未提交：${reason}`,
       detail:
         code === 'gemini_maintenance_busy'
-          ? '宿主当前有进行中的任务，请等待授权、终端、推理或维护任务结束后再重试。'
+          ? '宿主当前有进行中的任务，请等待授权、终端、推理或维护任务结束后重试；如需立即切换，可在确认框中开启「强制更新（5–10s 排空后中断在途请求并无损恢复）」。'
           : '服务端已明确拒绝本次维护请求，不会启动后台任务。',
       code,
     }
@@ -259,6 +305,64 @@ export function compareGeminiVersions(
   return 0
 }
 
+export function buildGeminiHostUpgradeCommand(
+  controlPlaneVersion?: string | null,
+  installDir?: string | null
+): string {
+  const dir =
+    typeof installDir === 'string' &&
+    /^\/[A-Za-z0-9._/-]{1,240}$/.test(installDir)
+      ? installDir
+      : '/opt/vm2api'
+  const cleanVer = String(controlPlaneVersion || '')
+    .trim()
+    .replace(/^v/, '')
+  if (/^\d{1,9}\.\d{1,9}\.\d{1,9}(?:-rc\.\d{1,9})?$/.test(cleanVer)) {
+    // Source installs copy local scripts and may have fetched the release without tags.
+    // Only image installs can safely pin a stale or missing VERSION before prepare-gemini.
+    return `sudo bash -c 'set -e
+cd ${dir}
+if [[ -e .git || -L .git ]]; then
+  if ! version=$(git show HEAD:VERSION) || [[ "\${version#v}" != "${cleanVer}" ]] ||
+     ! git diff --quiet HEAD -- VERSION deploy/install.sh deploy/payload.json "deploy/gemini*" \\
+       "scripts/*gemini*" scripts/fetch-artifact-grant.mjs "legacy/scripts/*gemini*" \\
+       legacy/node/src/lib/gemini src/lib/gemini src/lib/admin/artifact-grant.mjs; then
+    echo "无法确认宿主源码与控制面一致，请先同步 v${cleanVer} 源码再重试。" >&2
+    exit 1
+  fi
+else
+  curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/v${cleanVer}/deploy/install.sh -o deploy/install.sh.new
+  mv -f deploy/install.sh.new deploy/install.sh
+  echo ${cleanVer} > VERSION
+fi
+bash ${dir}/deploy/install.sh prepare-gemini --dir ${dir}'`
+  }
+  return `curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install-gemini.sh | sudo bash -s -- --dir ${dir}`
+}
+
+export function isGeminiHostBundleOutdated(
+  snapshot: Pick<
+    MaintenanceSnapshot,
+    'checks' | 'host_bundle_version' | 'control_plane_version'
+  >
+): boolean {
+  if (
+    snapshot.checks.some(
+      (item) =>
+        item.code === 'gemini_host_bundle_outdated' ||
+        item.code === 'gemini_maintenance_bundle_outdated' ||
+        (item.id === 'host_bundle' && item.state !== 'pass')
+    )
+  ) {
+    return true
+  }
+  const cmp = compareGeminiVersions(
+    snapshot.host_bundle_version,
+    snapshot.control_plane_version
+  )
+  return cmp !== null && cmp < 0
+}
+
 export const maintenanceActionLabels = {
   diagnose: '诊断宿主',
   install: '安装运行环境',
@@ -272,11 +376,21 @@ export const maintenanceActionLabels = {
 type MaintenanceAction = keyof typeof maintenanceActionLabels
 
 export type MaintenanceRequest =
-  | { action: 'update_cli' | 'update_native'; release_id: string }
-  | { action: 'install'; release_id?: string }
   | {
-      action: 'diagnose' | 'repair' | 'recover' | 'rollback'
+      action: 'update_cli' | 'update_native'
+      release_id: string
+      force?: boolean
+    }
+  | { action: 'install'; release_id?: string; force?: boolean }
+  | {
+      action: 'repair' | 'recover' | 'rollback'
       release_id?: never
+      force?: boolean
+    }
+  | {
+      action: 'diagnose'
+      release_id?: never
+      force?: never
     }
 
 export type MaintenanceRelease = {
@@ -315,6 +429,8 @@ export type MaintenanceSnapshot = {
     finished_at: string | null
   } | null
   supports_remote_releases?: boolean
+  host_bundle_version?: string | null
+  control_plane_version?: string | null
 }
 
 export type MaintenanceStatus =
@@ -324,9 +440,16 @@ export type MaintenanceStatus =
 export const maintenanceQueryOptions = queryOptions({
   queryKey: ['panel', 'gemini-maintenance'] as const,
   queryFn: async ({ signal }): Promise<MaintenanceStatus> => {
+    // The backend answers within its own 8s socket timeout; never let a
+    // stalled request leave the status view loading forever.
+    const controller = new AbortController()
+    const abort = () => controller.abort()
+    const timer = setTimeout(abort, MAINTENANCE_STATUS_TIMEOUT_MS)
+    if (signal.aborted) abort()
+    else signal.addEventListener('abort', abort, { once: true })
     try {
       const status = await api<MaintenanceStatus>(ROOT, {
-        signal,
+        signal: controller.signal,
         cache: 'no-store',
       })
       if (status?.available === true || status?.available === false)
@@ -340,7 +463,17 @@ export const maintenanceQueryOptions = queryOptions({
           code: 'maintenance_endpoint_missing',
         }
       }
+      if (controller.signal.aborted && !signal.aborted) {
+        throw new ApiError(
+          '读取宿主维护状态超时',
+          0,
+          'gemini_maintenance_timeout'
+        )
+      }
       throw error
+    } finally {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', abort)
     }
   },
   networkMode: 'always',
@@ -353,15 +486,20 @@ export const maintenanceQueryOptions = queryOptions({
       ? 1500
       : false
   },
+  refetchIntervalInBackground: false,
 })
 
 export async function startMaintenance({
   action,
   release_id,
+  force,
 }: MaintenanceRequest) {
+  const payload: Record<string, unknown> = { action }
+  if (release_id) payload.release_id = release_id
+  if (force === true) payload.force = true
   const snapshot = await api<MaintenanceSnapshot>(`${ROOT}/jobs`, {
     method: 'POST',
-    body: JSON.stringify(release_id ? { action, release_id } : { action }),
+    body: JSON.stringify(payload),
   })
   if (
     snapshot?.available !== true ||

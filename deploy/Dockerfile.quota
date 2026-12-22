@@ -1,8 +1,0 @@
-ARG UPSTREAM_IMAGE
-FROM ${UPSTREAM_IMAGE}
-ARG QUOTA_IMAGE_TAG
-ENV VM2API_QUOTA_IMAGE_TAG=${QUOTA_IMAGE_TAG}
-COPY src/ /opt/vm2api/src/
-COPY scripts/panel-upgrade.sh /opt/vm2api/scripts/
-RUN rm -rf /opt/vm2api/web/dist
-COPY web-dist/ /opt/vm2api/web/dist/

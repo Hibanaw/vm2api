@@ -1,43 +1,30 @@
-import { useState } from 'react'
+import { lazy, Suspense, useRef, useState } from 'react'
 import {
   useMutation,
   useQuery,
   useQueryClient,
   type QueryClient,
 } from '@tanstack/react-query'
+import { RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
-import { wrapSyncKernelFails } from '@/lib/wrap-health'
 import { Button } from '@/components/ui/button'
 import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
-import { ChoiceTiles } from '@/components/choice-tiles'
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
 import { meQueryOptions } from '@/features/auth/queries'
-import {
-  dashboardQueryOptions,
-  usageQueryOptions,
-} from '@/features/overview/queries'
+import { dashboardQueryOptions } from '@/features/overview/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
-import type { WrapSyncReport } from '@/features/wrap/queries'
-import {
-  syncReportFromError,
-  syncReportSummary,
-} from '@/features/wrap/sync-report'
+import type { FleetDialogKind } from './fleet-dialogs'
 
-type FleetAction = 'roll' | 'collect'
-
-type FleetReport = {
-  action?: FleetAction
-  total?: number
-  ok_count?: number
-  items?: { id?: string; ok?: boolean }[]
-}
+// 维护弹窗点开才下载；提交期间弹窗不能关闭，所以按钮不用再显示加载态。
+const FleetDialogs = lazy(() =>
+  import('./fleet-dialogs').then((m) => ({ default: m.FleetDialogs }))
+)
 
 type ProbeItem = {
   vm_id?: string
@@ -67,7 +54,6 @@ function errorText(value: unknown): string {
 async function invalidateFleet(qc: QueryClient) {
   await Promise.all([
     qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
-    qc.invalidateQueries({ queryKey: usageQueryOptions().queryKey }),
     qc.invalidateQueries({ queryKey: proxiesQueryOptions().queryKey }),
     qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
     qc.invalidateQueries({
@@ -79,16 +65,25 @@ async function invalidateFleet(qc: QueryClient) {
   ])
 }
 
-export function FleetActions() {
+export function FleetActions({
+  onRefresh,
+}: {
+  onRefresh?: (qc: QueryClient) => Promise<void> | void
+} = {}) {
   const qc = useQueryClient()
   const me = useQuery(meQueryOptions())
   // 额度探测、全槽更新、重装内核都是管理员接口，其它角色点了只会 403。
   const canManage = me.data?.role === 'admin'
-  const [fleetOpen, setFleetOpen] = useState(false)
-  const [kernelOpen, setKernelOpen] = useState(false)
-  const [kernelMode, setKernelMode] = useState<'keep' | 'traits'>('keep')
+  const [dialog, setDialog] = useState<FleetDialogKind | null>(null)
+  const [opened, setOpened] = useState(false)
+  const openDialog = (kind: FleetDialogKind) => {
+    setOpened(true)
+    setDialog(kind)
+  }
+  const moreBtnRef = useRef<HTMLButtonElement>(null)
+  const returnFocusRef = useRef<HTMLButtonElement | null>(null)
   const refresh = useMutation({
-    mutationFn: () => invalidateFleet(qc),
+    mutationFn: () => Promise.all([invalidateFleet(qc), onRefresh?.(qc)]),
     onSuccess: () => toast.success('已刷新'),
   })
   const probe = useMutation({
@@ -118,185 +113,84 @@ export function FleetActions() {
     },
     onError: (error: Error) => toast.error(error.message),
   })
-  const fleet = useMutation({
-    mutationFn: (action: FleetAction) =>
-      api<FleetReport>('/api/panel/vms/fleet-update', {
-        method: 'POST',
-        body: JSON.stringify({ action, concurrency: 4 }),
-      }),
-    onSuccess: async (report) => {
-      const items = report.items || []
-      const total = report.total ?? items.length
-      const ok = report.ok_count ?? items.filter((x) => x?.ok).length
-      const failed = items.filter((x) => x && !x.ok).map((x) => x.id || '?')
-      const label = report.action === 'collect' ? '仅采集' : '重载并采集'
-      if (failed.length) {
-        toast.error(`${label} ${ok}/${total} · 失败 ${failed.join('、')}`)
-      } else {
-        toast.success(`${label} ${ok}/${total}`)
-      }
-      setFleetOpen(false)
-      await invalidateFleet(qc)
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
-  const wrapSync = useMutation({
-    mutationFn: (mode: 'keep' | 'traits') =>
-      api<WrapSyncReport>('/api/panel/wrap-cli/sync', {
-        method: 'POST',
-        body: JSON.stringify({ restart: true, mode }),
-      }),
-    onSuccess: (report) => {
-      const total = report.total ?? 0
-      const ok = report.ok_count ?? 0
-      const kernelFail = wrapSyncKernelFails(report.items)
-      if ((report.failed_count || 0) > 0) {
-        toast.error(`kernel 重装 ${syncReportSummary(report)}`)
-      } else if (kernelFail > 0) {
-        toast.error(`kernel 文件 ${ok}/${total}，进程未起来 ${kernelFail}`)
-      } else {
-        toast.success(`kernel 重装 ${ok}/${total}`)
-      }
-      setKernelOpen(false)
-    },
-    onError: (error: Error) => {
-      // 部分槽失败时网关回 400，正文仍是逐槽报告。
-      const report = syncReportFromError(error)
-      toast.error(
-        report ? `kernel 重装 ${syncReportSummary(report)}` : error.message
-      )
-    },
-    onSettled: () => invalidateFleet(qc),
-  })
-
+  const extraActions: [string, boolean, () => void][] = [
+    ['额度探测', probe.isPending, () => probe.mutate()],
+    ['全槽更新', false, () => openDialog('fleet')],
+    ['重装当前内核', false, () => openDialog('kernel')],
+  ]
   return (
-    <div className='hidden items-center gap-2 md:flex'>
+    <div className='flex items-center gap-2'>
       <Button
         variant='outline'
         size='sm'
+        aria-label='刷新'
+        title='刷新'
+        className='max-md:size-8 max-md:px-0'
         onClick={() => refresh.mutate()}
-        disabled={refresh.isPending}
         loading={refresh.isPending}
       >
-        刷新
+        <RefreshCw aria-hidden='true' className='size-4 md:hidden' />
+        <span className='hidden md:inline'>刷新</span>
       </Button>
       {canManage ? (
         <>
-          <Button
-            variant='outline'
-            size='sm'
-            onClick={() => probe.mutate()}
-            disabled={probe.isPending}
-            loading={probe.isPending}
-          >
-            额度探测
-          </Button>
-          <Button
-            variant='outline'
-            size='sm'
-            onClick={() => setFleetOpen(true)}
-            disabled={fleet.isPending}
-            loading={fleet.isPending}
-          >
-            全槽更新
-          </Button>
-          <Button
-            variant='outline'
-            size='sm'
-            onClick={() => setKernelOpen(true)}
-            disabled={wrapSync.isPending}
-            loading={wrapSync.isPending}
-          >
-            重装当前内核
-          </Button>
+          {extraActions.map(([label, pending, run]) => (
+            <Button
+              key={label}
+              variant='outline'
+              size='sm'
+              className='hidden md:inline-flex'
+              onClick={(e) => {
+                returnFocusRef.current = e?.currentTarget ?? null
+                run()
+              }}
+              loading={pending}
+            >
+              {label}
+            </Button>
+          ))}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                ref={moreBtnRef}
+                variant='outline'
+                size='icon'
+                aria-label='更多全局操作'
+                title='更多全局操作'
+                className='size-8 text-base leading-none md:hidden'
+              >
+                ⋯
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align='end'>
+              {extraActions.map(([label, pending, run]) => (
+                <DropdownMenuItem
+                  key={label}
+                  disabled={pending}
+                  onSelect={() => {
+                    returnFocusRef.current = moreBtnRef.current
+                    run()
+                  }}
+                >
+                  {label}
+                </DropdownMenuItem>
+              ))}
+            </DropdownMenuContent>
+          </DropdownMenu>
         </>
       ) : null}
 
-      <Dialog open={fleetOpen} onOpenChange={setFleetOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>全槽更新</DialogTitle>
-          </DialogHeader>
-          <p className='text-sm text-muted-foreground'>
-            重装当前内核：本地槽换挂载的 kernel / cli-node
-            并重启进程；集群槽用同一份 kernel、cli-node 和 Go
-            遥测重建镜像，再换容器。凭证和指纹保留。
-          </p>
-          <p className='text-sm text-muted-foreground'>
-            全槽更新只重载已在跑的 runtime 并采集特征，不换二进制。KVM
-            槽在适配器未接线时会失败并跳过。
-          </p>
-          <DialogFooter>
-            <Button
-              variant='outline'
-              onClick={() => setFleetOpen(false)}
-              disabled={fleet.isPending}
-            >
-              取消
-            </Button>
-            <Button
-              variant='outline'
-              disabled={fleet.isPending}
-              loading={fleet.isPending}
-              onClick={() => fleet.mutate('collect')}
-            >
-              只采集
-            </Button>
-            <Button
-              disabled={fleet.isPending}
-              loading={fleet.isPending}
-              onClick={() => fleet.mutate('roll')}
-            >
-              重载并采集
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-      <Dialog open={kernelOpen} onOpenChange={setKernelOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>重装当前内核</DialogTitle>
-          </DialogHeader>
-          <p className='text-sm text-muted-foreground'>
-            本地槽和集群槽都换成当前 kernel、cli-node 与 Go 遥测。Codex
-            槽不参与。
-          </p>
-          <ChoiceTiles
-            label='更新方式'
-            value={kernelMode}
-            onChange={setKernelMode}
-            choices={[
-              {
-                value: 'keep',
-                title: '保留原数据重建',
-                detail: '留下凭证、指纹和统计，只换服务并重启运行中的槽。',
-              },
-              {
-                value: 'traits',
-                title: '重建新特征',
-                detail: '本机槽清家目录并重抽计算机身份；集群槽仍只换镜像。',
-              },
-            ]}
+      {opened ? (
+        <Suspense fallback={null}>
+          <FleetDialogs
+            open={dialog}
+            onClose={() => setDialog(null)}
+            returnFocusRef={returnFocusRef}
+            moreBtnRef={moreBtnRef}
+            invalidate={() => invalidateFleet(qc)}
           />
-          <DialogFooter>
-            <Button
-              variant='outline'
-              onClick={() => setKernelOpen(false)}
-              disabled={wrapSync.isPending}
-            >
-              取消
-            </Button>
-            <Button
-              disabled={wrapSync.isPending}
-              loading={wrapSync.isPending}
-              variant={kernelMode === 'traits' ? 'destructive' : 'default'}
-              onClick={() => wrapSync.mutate(kernelMode)}
-            >
-              {kernelMode === 'keep' ? '保留原数据重建' : '重建新特征'}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+        </Suspense>
+      ) : null}
     </div>
   )
 }

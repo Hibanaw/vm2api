@@ -1,3 +1,4 @@
+import { useId, useRef } from 'react'
 import type { PolicyPrice } from '@/types/panel-pricing'
 import { BadgeDollarSign, Gauge, SlidersHorizontal } from 'lucide-react'
 import { cn } from '@/lib/utils'
@@ -12,8 +13,10 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  DialogTrigger,
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import {
   Select,
   SelectContent,
@@ -35,11 +38,17 @@ import {
   type ModelPlatform,
   type ModelPolicy,
   type Pass1mMode,
+  DEFAULT_GEMINI_EFFORT,
   catalogFacts,
   contextWindowLabel,
   fastAliasState,
+  geminiDefaultEffort,
+  geminiSupportedEfforts,
+  geminiSupportsEffort,
   passContext1mEffective,
   passContext1mMode,
+  preferredGeminiDefaultEffort,
+  sortGeminiEfforts,
   thinkingPolicyLabel,
 } from './policy'
 import {
@@ -78,6 +87,8 @@ export function ModelRow({
   onParam,
   onPass1m,
 }: Props) {
+  const uid = useId()
+  const configBtnRef = useRef<HTMLButtonElement>(null)
   const on = model.enabled !== false
   const win = contextWindowLabel(model)
   const caps = model.capabilities || {}
@@ -105,8 +116,29 @@ export function ModelRow({
   const facts = openai ? catalogFacts(model) : null
   const fast =
     !openai || /-fast$/i.test(model.id) ? null : fastAliasState(model)
-  const geminiDefaultEffort =
-    params.default_effort === 'off' ? '不补' : params.default_effort || 'medium'
+  const googleSupportedEfforts = google ? geminiSupportedEfforts(model) : []
+  const googleSupportsEffort = google && geminiSupportsEffort(model)
+  const googleDefaultEffort = google ? geminiDefaultEffort(model) : ''
+  const googleRecommendedEffort = google
+    ? preferredGeminiDefaultEffort(googleSupportedEfforts)
+    : DEFAULT_GEMINI_EFFORT
+  const googleEffortOptions = google
+    ? sortGeminiEfforts([
+        ...googleSupportedEfforts,
+        ...(googleDefaultEffort && googleDefaultEffort !== 'off'
+          ? [googleDefaultEffort]
+          : []),
+      ])
+    : []
+  const googleDefaultEffortLabel =
+    googleDefaultEffort === 'off'
+      ? '关闭'
+      : googleSupportsEffort
+        ? googleDefaultEffort
+        : '不支持'
+  const googleMaxTokensDefault =
+    params.max_tokens_default ?? params.default_max_tokens ?? 16384
+  const googleMaxTokensCap = params.max_tokens_cap ?? 65536
 
   return (
     <Dialog
@@ -117,21 +149,11 @@ export function ModelRow({
     >
       <div
         className={cn(
-          'group rounded-xl border border-border/70 bg-card p-3 text-sm shadow-sm transition-[border-color,box-shadow,transform,background-color] duration-200 hover:-translate-y-0.5 hover:border-primary/35 hover:bg-muted/15 hover:shadow-md',
+          'group rounded-xl border border-border/70 bg-card p-3 text-sm shadow-sm transition-[border-color,box-shadow,transform,background-color] duration-200 hover:-translate-y-0.5 hover:border-primary/35 hover:bg-muted/15 hover:shadow-md motion-reduce:transition-none motion-reduce:hover:translate-y-0',
           !on && 'opacity-65'
         )}
       >
-        <div
-          role='button'
-          tabIndex={0}
-          className='grid gap-3 outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 sm:grid-cols-[minmax(0,1fr)_auto]'
-          onClick={onToggleOpen}
-          onKeyDown={(event) => {
-            if (event.key !== 'Enter' && event.key !== ' ') return
-            event.preventDefault()
-            onToggleOpen()
-          }}
-        >
+        <div className='grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto]'>
           <div className='min-w-0 space-y-3'>
             <div className='flex items-start gap-3'>
               <div className='mt-0.5 grid size-9 shrink-0 place-items-center rounded-lg bg-muted/70 ring-1 ring-border/60'>
@@ -145,6 +167,11 @@ export function ModelRow({
                   <Badge variant={live ? 'default' : 'secondary'}>
                     {live ? '对外' : '隐藏'}
                   </Badge>
+                  {google &&
+                  (model.id.startsWith('anti-') ||
+                    model.id.startsWith('ag-')) ? (
+                    <Badge variant='outline'>Antigravity 3P</Badge>
+                  ) : null}
                   {on ? null : <Badge variant='outline'>停用</Badge>}
                 </div>
                 <p className='mt-1 truncate font-mono text-[11px] text-muted-foreground'>
@@ -167,10 +194,18 @@ export function ModelRow({
             {facts ? (
               <OpenaiCardMetrics facts={facts} />
             ) : google ? (
-              <div className='grid gap-2 text-xs sm:grid-cols-3'>
+              <div className='grid gap-2 text-xs sm:grid-cols-4'>
                 <Metric label='上下文' value={win.text} strong />
-                <Metric label='缺省思考' value={geminiDefaultEffort} />
-                <Metric label='适用范围' value='Gemini 槽位' />
+                <Metric label='输出上限' value={formatK(googleMaxTokensCap)} />
+                <Metric
+                  label='支持思考等级'
+                  value={
+                    googleSupportedEfforts.length
+                      ? googleSupportedEfforts.join(' / ')
+                      : '不支持'
+                  }
+                />
+                <Metric label='缺省 effort' value={googleDefaultEffortLabel} />
               </div>
             ) : (
               <div className='grid gap-2 text-xs sm:grid-cols-3'>
@@ -197,7 +232,7 @@ export function ModelRow({
               </div>
             )}
 
-            {claude ? (
+            {claude || google ? (
               <div className='flex flex-wrap gap-1.5'>
                 {(model.aliases || []).slice(0, 4).map((alias) => (
                   <Badge key={alias} variant='outline' className='font-mono'>
@@ -219,26 +254,44 @@ export function ModelRow({
           </div>
 
           <div className='flex items-center justify-between gap-3 sm:w-32 sm:flex-col sm:items-end'>
-            <div
-              className='flex items-center gap-2 rounded-lg border border-border/60 bg-background/70 px-2 py-1.5'
-              onClick={(event) => event.stopPropagation()}
+            <Label
+              htmlFor={`${uid}-card-enabled`}
+              className='flex min-h-6 cursor-pointer items-center gap-2 rounded-lg border border-border/60 bg-background/70 px-2 py-1.5 text-xs font-normal text-muted-foreground pointer-coarse:min-h-11'
             >
               <Checkbox
+                id={`${uid}-card-enabled`}
                 checked={on}
                 onCheckedChange={(value) => onToggleEnabled(value === true)}
                 aria-label={`启用 ${displayName}`}
               />
-              <span className='text-xs text-muted-foreground'>启用</span>
-            </div>
-            <Button size='sm' variant='outline' className='gap-1.5'>
-              <SlidersHorizontal className='size-3.5' />
-              配置
-            </Button>
+              <span>启用</span>
+            </Label>
+            <DialogTrigger asChild>
+              <Button
+                ref={configBtnRef}
+                type='button'
+                size='sm'
+                variant='outline'
+                className='gap-1.5'
+                aria-label={`配置 ${displayName}`}
+              >
+                <SlidersHorizontal className='size-3.5' aria-hidden='true' />
+                配置
+              </Button>
+            </DialogTrigger>
           </div>
         </div>
       </div>
 
-      <DialogContent className='max-h-[min(92svh,760px)] overflow-y-auto sm:max-w-3xl'>
+      <DialogContent
+        className='max-h-[min(92svh,760px)] overflow-y-auto sm:max-w-3xl'
+        onCloseAutoFocus={(e) => {
+          if (configBtnRef.current?.isConnected) {
+            e.preventDefault()
+            configBtnRef.current.focus()
+          }
+        }}
+      >
         <DialogHeader className='gap-3'>
           <div className='flex items-start gap-3'>
             <div className='grid size-11 shrink-0 place-items-center rounded-xl bg-muted ring-1 ring-border/70'>
@@ -263,12 +316,13 @@ export function ModelRow({
         <div className='grid gap-4 lg:grid-cols-[minmax(0,1fr)_18rem]'>
           <section className='space-y-4'>
             <Panel
-              title={claude ? '模型覆写' : '目录'}
+              title={claude || google ? '模型覆写' : '目录'}
               icon={<SlidersHorizontal className='size-4' />}
             >
-              <EditorRow label='对外启用'>
+              <EditorRow label='对外启用' htmlFor={`${uid}-dialog-enabled`}>
                 <div className='flex items-center gap-2'>
                   <Checkbox
+                    id={`${uid}-dialog-enabled`}
                     checked={on}
                     onCheckedChange={(value) => onToggleEnabled(value === true)}
                     aria-label='对外启用'
@@ -280,8 +334,12 @@ export function ModelRow({
               </EditorRow>
               {claude ? (
                 <>
-                  <EditorRow label='配置的上下文窗口'>
+                  <EditorRow
+                    label='配置的上下文窗口'
+                    htmlFor={`${uid}-context-window`}
+                  >
                     <NumberInput
+                      id={`${uid}-context-window`}
                       value={Number(caps.context_window || 0)}
                       onChange={(value) =>
                         onModel((rec) => {
@@ -295,10 +353,14 @@ export function ModelRow({
                     <span className='text-xs text-muted-foreground'>token</span>
                   </EditorRow>
                   <div className='space-y-2'>
-                    <span className='text-xs font-medium text-muted-foreground'>
+                    <Label
+                      htmlFor={`${uid}-aliases`}
+                      className='text-xs font-medium text-muted-foreground'
+                    >
                       别名
-                    </span>
+                    </Label>
                     <Textarea
+                      id={`${uid}-aliases`}
                       className='min-h-24 font-mono text-xs'
                       value={(model.aliases || []).join('\n')}
                       placeholder='每行一个别名，例如 claude-haiku-5-5-private'
@@ -312,10 +374,31 @@ export function ModelRow({
                 </>
               ) : google ? (
                 <div className='space-y-3'>
+                  <div className='space-y-2'>
+                    <Label
+                      htmlFor={`${uid}-google-aliases`}
+                      className='text-xs font-medium text-muted-foreground'
+                    >
+                      别名
+                    </Label>
+                    <Textarea
+                      id={`${uid}-google-aliases`}
+                      className='min-h-20 font-mono text-xs'
+                      value={(model.aliases || []).join('\n')}
+                      placeholder='每行一个别名，例如 nano-banana-2'
+                      onChange={(event) =>
+                        onModel((rec) => {
+                          rec.aliases = splitList(event.target.value)
+                        })
+                      }
+                    />
+                  </div>
                   <p className='text-xs leading-5 text-muted-foreground'>
-                    此模型仅用于 Google Gemini 系列模型与 Gemini
-                    系列槽位；关闭后将不再进入 Gemini 公开目录，也不会调度到
-                    Gemini 槽位。
+                    {model.id.startsWith('anti-')
+                      ? '此模型为 Antigravity 第三方模型（anti- 前缀与原生 Claude 池隔离），路由到授权 Gemini / Antigravity 槽位；关闭后将不再进入公开目录或参与调度。'
+                      : model.id.startsWith('ag-')
+                        ? '此模型为 Antigravity 第三方模型（ag- 前缀与原生 Claude / GPT 池隔离），路由到授权 Gemini / Antigravity 槽位；关闭后将不再进入公开目录或参与调度。'
+                        : '此模型仅用于 Google Gemini 系列模型与 Gemini 系列槽位；关闭后将不再进入 Gemini 公开目录，也不会调度到 Gemini 槽位。'}
                   </p>
                 </div>
               ) : (
@@ -326,9 +409,10 @@ export function ModelRow({
                     整流，因此这里没有参数可调。别名请用上方的「模型映射」。
                   </p>
                   {fast ? (
-                    <EditorRow label='Fast 别名'>
+                    <EditorRow label='Fast 别名' htmlFor={`${uid}-fast-alias`}>
                       <div className='flex min-w-0 flex-wrap items-center gap-2'>
                         <Checkbox
+                          id={`${uid}-fast-alias`}
                           checked={fast.enabled}
                           disabled={!fast.available}
                           onCheckedChange={(value) =>
@@ -356,32 +440,47 @@ export function ModelRow({
 
             {claude ? (
               <Panel title='模型参数' icon={<Gauge className='size-4' />}>
-                <EditorRow label='默认 max_tokens'>
+                <EditorRow
+                  label='默认 max_tokens'
+                  htmlFor={`${uid}-max-tokens-default`}
+                >
                   <NumberInput
+                    id={`${uid}-max-tokens-default`}
                     value={params.max_tokens_default ?? 8192}
                     onChange={(value) => onParam('max_tokens_default', value)}
                   />
                 </EditorRow>
-                <EditorRow label='max_tokens 上限'>
+                <EditorRow
+                  label='max_tokens 上限'
+                  htmlFor={`${uid}-max-tokens-cap`}
+                >
                   <NumberInput
+                    id={`${uid}-max-tokens-cap`}
                     value={params.max_tokens_cap ?? 64000}
                     onChange={(value) => onParam('max_tokens_cap', value)}
                   />
                 </EditorRow>
-                <EditorRow label='fallback budget'>
+                <EditorRow
+                  label='fallback budget'
+                  htmlFor={`${uid}-fallback-budget`}
+                >
                   <NumberInput
+                    id={`${uid}-fallback-budget`}
                     value={fallback}
                     onChange={(value) =>
                       onParam('thinking_fallback_budget', value)
                     }
                   />
                 </EditorRow>
-                <EditorRow label='adaptive'>
+                <EditorRow label='adaptive' htmlFor={`${uid}-on-adaptive`}>
                   <Select
                     value={params.on_adaptive || 'passthrough'}
                     onValueChange={(value) => onParam('on_adaptive', value)}
                   >
-                    <SelectTrigger className='h-8 w-full sm:w-[220px]'>
+                    <SelectTrigger
+                      id={`${uid}-on-adaptive`}
+                      className='h-8 w-full sm:w-[220px]'
+                    >
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -393,12 +492,15 @@ export function ModelRow({
                     </SelectContent>
                   </Select>
                 </EditorRow>
-                <EditorRow label='enabled'>
+                <EditorRow label='enabled' htmlFor={`${uid}-on-enabled`}>
                   <Select
                     value={onEnabled}
                     onValueChange={(value) => onParam('on_enabled', value)}
                   >
-                    <SelectTrigger className='h-8 w-full sm:w-[220px]'>
+                    <SelectTrigger
+                      id={`${uid}-on-enabled`}
+                      className='h-8 w-full sm:w-[220px]'
+                    >
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -407,13 +509,19 @@ export function ModelRow({
                     </SelectContent>
                   </Select>
                 </EditorRow>
-                <EditorRow label='缺省 effort'>
+                <EditorRow
+                  label='缺省 effort'
+                  htmlFor={`${uid}-default-effort`}
+                >
                   <Select
                     value={params.default_effort || 'high'}
                     onValueChange={(value) => onParam('default_effort', value)}
                     disabled={!caps.supports_effort}
                   >
-                    <SelectTrigger className='h-8 w-full sm:w-[220px]'>
+                    <SelectTrigger
+                      id={`${uid}-default-effort`}
+                      className='h-8 w-full sm:w-[220px]'
+                    >
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -434,30 +542,72 @@ export function ModelRow({
                 )}
               </Panel>
             ) : google ? (
-              <Panel title='思考等级参数' icon={<Gauge className='size-4' />}>
-                <EditorRow label='缺省思考等级'>
+              <Panel title='模型参数' icon={<Gauge className='size-4' />}>
+                <EditorRow
+                  label='默认 max_tokens'
+                  htmlFor={`${uid}-g-max-tokens-default`}
+                >
+                  <NumberInput
+                    id={`${uid}-g-max-tokens-default`}
+                    value={googleMaxTokensDefault}
+                    onChange={(value) => onParam('max_tokens_default', value)}
+                  />
+                </EditorRow>
+                <EditorRow
+                  label='max_tokens 上限'
+                  htmlFor={`${uid}-g-max-tokens-cap`}
+                >
+                  <NumberInput
+                    id={`${uid}-g-max-tokens-cap`}
+                    value={googleMaxTokensCap}
+                    onChange={(value) => onParam('max_tokens_cap', value)}
+                  />
+                </EditorRow>
+                <EditorRow
+                  label='缺省思考等级'
+                  htmlFor={`${uid}-g-default-effort`}
+                >
                   <Select
-                    value={params.default_effort || 'medium'}
+                    value={googleSupportsEffort ? googleDefaultEffort : 'off'}
                     onValueChange={(value) => onParam('default_effort', value)}
+                    disabled={!googleSupportsEffort}
                   >
-                    <SelectTrigger className='h-8 w-full sm:w-[220px]'>
-                      <SelectValue />
+                    <SelectTrigger
+                      id={`${uid}-g-default-effort`}
+                      className='h-8 w-full sm:w-[220px]'
+                    >
+                      <SelectValue>
+                        {!googleSupportsEffort || googleDefaultEffort === 'off'
+                          ? '关闭 (off)'
+                          : googleDefaultEffort === googleRecommendedEffort
+                            ? `${googleDefaultEffort}（默认）`
+                            : googleDefaultEffort}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value='off'>不补</SelectItem>
-                      <SelectItem value='minimal'>minimal</SelectItem>
-                      <SelectItem value='low'>low</SelectItem>
-                      <SelectItem value='medium'>medium（默认）</SelectItem>
-                      <SelectItem value='high'>high</SelectItem>
-                      <SelectItem value='xhigh'>xhigh</SelectItem>
-                      <SelectItem value='max'>max</SelectItem>
+                      <SelectItem value='off'>关闭 (off)</SelectItem>
+                      {googleEffortOptions.map((tier) => (
+                        <SelectItem key={tier} value={tier}>
+                          {tier === googleRecommendedEffort
+                            ? `${tier}（默认）`
+                            : tier}
+                        </SelectItem>
+                      ))}
                     </SelectContent>
                   </Select>
                 </EditorRow>
-                <p className='text-xs leading-5 text-muted-foreground'>
-                  Gemini 请求未携带思考等级（thinkingLevel / reasoning_effort /
-                  thinking 等）时自动使用此缺省值，默认一律为 medium。
-                </p>
+                {googleSupportsEffort ? (
+                  <p className='text-xs leading-5 text-muted-foreground'>
+                    Gemini 请求未携带思考等级（thinkingLevel / reasoning_effort
+                    / output_config.effort 等）时自动使用此缺省值，默认{' '}
+                    {googleRecommendedEffort}（有 medium 档取
+                    medium，否则取最低可用档）。
+                  </p>
+                ) : (
+                  <p className='text-xs leading-5 text-muted-foreground'>
+                    该模型不支持思考等级（effort），已固定关闭。
+                  </p>
+                )}
               </Panel>
             ) : null}
           </section>
@@ -482,6 +632,8 @@ export function ModelRow({
                   }}
                 >
                   <SelectTrigger
+                    id={`${uid}-pass-1m`}
+                    aria-label='官方 1M beta 策略'
                     className={cn('h-9 w-full', inheritHit && 'text-primary')}
                     title={
                       inheritHit
@@ -553,7 +705,16 @@ export function ModelRow({
               ) : google ? (
                 <>
                   <Fact label='上下文' value={win.text} />
-                  <Fact label='缺省思考等级' value={geminiDefaultEffort} />
+                  <Fact label='输出上限' value={formatK(googleMaxTokensCap)} />
+                  <Fact
+                    label='支持思考等级'
+                    value={
+                      googleSupportedEfforts.length
+                        ? googleSupportedEfforts.join(' / ')
+                        : '不支持'
+                    }
+                  />
+                  <Fact label='缺省思考等级' value={googleDefaultEffortLabel} />
                   <Fact
                     label='目录状态'
                     value={live ? '对外可见' : '未进入目录'}
@@ -592,19 +753,39 @@ export function ModelRow({
 }
 
 function NumberInput({
+  id,
   value,
   onChange,
 }: {
+  id?: string
   value: number
   onChange: (value: number) => void
 }) {
   return (
     <Input
+      id={id}
       className='field-count h-8 w-full sm:w-[150px]'
       type='number'
       min={0}
-      value={value}
-      onChange={(event) => onChange(Number(event.target.value) || 0)}
+      defaultValue={String(value)}
+      onChange={(event) => {
+        const next = event.target.value
+        if (next.trim() === '') return
+        const parsed = Number(next)
+        if (Number.isFinite(parsed) && parsed >= 0) {
+          onChange(parsed)
+        }
+      }}
+      onBlur={(event) => {
+        const raw = event.currentTarget.value
+        const parsed = Number(raw)
+        const clamped =
+          raw.trim() === '' || !Number.isFinite(parsed) || parsed < 0
+            ? 0
+            : parsed
+        event.currentTarget.value = String(clamped)
+        if (clamped !== value) onChange(clamped)
+      }}
     />
   )
 }

@@ -10,9 +10,12 @@ import {
   observeWindowRect,
   windowScroll,
 } from '@tanstack/virtual-core'
+import {
+  useIsomorphicLayoutEffect,
+  VirtualScrollerContext,
+} from './virtual-layout'
 
-const useIsomorphicLayoutEffect =
-  typeof document !== 'undefined' ? React.useLayoutEffect : React.useEffect
+export * from './virtual-layout'
 
 const scheduleRerender = (rerender: React.DispatchWithoutAction) => {
   if (typeof queueMicrotask === 'function') {
@@ -84,13 +87,28 @@ export function useWindowVirtualizer<TItemElement extends Element>(
     | 'observeElementOffset'
     | 'scrollToFn'
   >
-): Virtualizer<Window, TItemElement> {
-  return useVirtualizerBase<Window, TItemElement>({
+): Virtualizer<Window, TItemElement> | Virtualizer<Element, TItemElement> {
+  const scroller = React.useContext(VirtualScrollerContext)
+  const windowOptions: VirtualizerOptions<Window, TItemElement> = {
     getScrollElement: () => (typeof document !== 'undefined' ? window : null),
     observeElementRect: observeWindowRect,
     observeElementOffset: observeWindowOffset,
     scrollToFn: windowScroll,
     initialOffset: () => (typeof document !== 'undefined' ? window.scrollY : 0),
     ...options,
-  })
+  }
+  // 两种滚动源的选项结构相同，只有元素类型不同；同一个实例按当前滚动源读写。
+  const resolved = scroller
+    ? {
+        ...windowOptions,
+        getScrollElement: () => scroller,
+        observeElementRect,
+        observeElementOffset,
+        scrollToFn: elementScroll,
+        initialOffset: () => scroller.scrollTop,
+      }
+    : windowOptions
+  return useVirtualizerBase(
+    resolved as unknown as VirtualizerOptions<Element, TItemElement>
+  )
 }

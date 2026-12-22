@@ -1,3 +1,13 @@
+export type RequestLogLiveMeta = {
+  phase?: string
+  attempt_count?: number
+  started_at?: number
+  ttft_ms?: number | null
+  vm_id?: string | null
+  account_id?: string | null
+  active_provider?: string | null
+}
+
 export type RequestLogItem = {
   request_id?: string
   id?: string
@@ -5,6 +15,10 @@ export type RequestLogItem = {
   ts?: string
   created_at?: string
   status?: number | string
+  /** 是否仍在处理中（Redis 在飞请求合并到列表顶部时为 true）。 */
+  in_flight?: boolean
+  /** 进行中请求的实时阶段与节点元数据。 */
+  _live?: RequestLogLiveMeta | null
   model?: string
   requested_model?: string
   upstream_model?: string
@@ -24,6 +38,8 @@ export type RequestLogItem = {
   error_owner?: ErrorOwner
   error_code?: string
   error_message?: string
+  upstream_type?: string | null
+  error_details?: Record<string, string | number | boolean> | null
   vm_id?: string
   duration_ms?: number
   attempt_count?: number
@@ -48,6 +64,11 @@ export type RequestLogItem = {
   outbound_headers?: Record<string, unknown> | null
   outbound_headers_source?: 'cli_final' | 'unavailable' | null
   worker_envelope_headers?: Record<string, unknown> | null
+  /** 超出单条 debug 记录体积上限时，PG 写入器会截断为 `{ _truncated: true, _original_bytes, _max_bytes, preview }`。 */
+  _truncated?: boolean
+  _original_bytes?: number
+  _max_bytes?: number
+  preview?: string
   [key: string]: unknown
 }
 
@@ -58,32 +79,6 @@ export type DebugResponseCapture = {
   /** 实际写出的总字节数（未截断）。 */
   bytes: number
   truncated: boolean
-}
-
-export type RequestAttempt = {
-  id?: number
-  request_id?: string
-  attempt_no?: number
-  vm_id?: string | null
-  account_id?: string | null
-  model?: string | null
-  selection_reason?: string | null
-  started_at?: string
-  completed_at?: string | null
-  upstream_status?: number | string | null
-  error_scope?: string | null
-  action?: string | null
-  cooldown_until?: number | null
-  downstream_committed?: boolean
-  status?: number | string | null
-  terminal_state?: string | null
-  usage?: Record<string, unknown> | null
-  wait_ms?: number | null
-  queue_wait_ms?: number | null
-  scheduling_ms?: number | null
-  ttft_ms?: number | null
-  latency_ms?: number | null
-  [key: string]: unknown
 }
 
 /** `GET /request-logs` normal 模式响应。debug 模式不返回 total/limit/offset。 */
@@ -120,6 +115,13 @@ export type ErrorCodeBucket = {
   last_message?: string | null
   last_status?: number | null
   last_model?: string | null
+  last_vm_id?: string | null
+  last_vm_code?: string | null
+  top_vms?: Array<{
+    vm_id: string
+    vm_code?: string | null
+    count: number
+  }>
 }
 
 /** 入站鉴权失败按 (key, ip) 分组的汇总。不受屏蔽影响，直接查 DB。 */
@@ -145,8 +147,4 @@ export type ErrorCollection = {
 
 export type RequestLogDetailPayload = {
   item?: RequestLogItem
-}
-
-export type RequestLogAttemptsPayload = {
-  attempts?: RequestAttempt[]
 }

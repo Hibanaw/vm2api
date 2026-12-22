@@ -1,18 +1,51 @@
-import type { Dashboard } from '@/types/panel-overview'
-import type { Vm } from '@/types/panel-vm'
+import type { UsageAccountRow } from '@/types/panel-usage'
+import type { CredentialLifecycleSummary, Vm } from '@/types/panel-vm'
 import {
   expiresAtToMs,
-  fableCap,
-  fableCardInfo,
-  fmtReset,
   fmtResetClock,
   resetCountdown,
-  statusColorForPct,
 } from '@/lib/fable-status'
-import { fmtUsd } from '@/lib/format'
+import { fmtNum, fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import {
+  credentialLifecycleTooltip,
+  vmCostLedger,
+  vmTotalRequests,
+} from '@/lib/vm-usage'
 import { Progress } from '@/components/ui/progress'
+
+export function VmLifetimeMetric({
+  vm,
+  lifecycle = vm.credential_lifecycle,
+  accounts,
+  label = '全生命周期总消耗',
+  className,
+}: {
+  vm: Vm
+  lifecycle?: CredentialLifecycleSummary | null
+  accounts?: UsageAccountRow[]
+  label?: string
+  className?: string
+}) {
+  const current = { ...vm, credential_lifecycle: lifecycle }
+  const [, , total] = vmCostLedger(current, accounts)
+  const requests = vmTotalRequests(current, accounts)
+  return (
+    <div
+      className={cn('min-w-0', className)}
+      title={lifecycle ? credentialLifecycleTooltip(lifecycle) : total.note}
+    >
+      <div className='text-xs text-muted-foreground'>{label}</div>
+      <div className='mt-0.5 text-lg font-semibold tabular-nums'>
+        {fmtUsd(total.cost, 2)}
+      </div>
+      <div className='text-[11px] text-muted-foreground tabular-nums'>
+        {requests > 0 ? `${fmtNum(requests)} req · ` : ''}
+        {fmtNum(total.tokens)} tok · {total.label}
+      </div>
+    </div>
+  )
+}
 
 export function Field({
   label,
@@ -26,12 +59,14 @@ export function Field({
   return (
     <div
       className={cn(
-        'grid grid-cols-[6.5rem_1fr] items-start gap-x-3 text-sm',
+        'grid grid-cols-1 items-start gap-1 text-sm sm:grid-cols-[6.5rem_1fr] sm:gap-3',
         compact ? 'py-1' : 'py-1.5'
       )}
     >
-      <div className='text-muted-foreground'>{label}</div>
-      <div className='min-w-0 break-all'>{children}</div>
+      <div className='text-xs text-muted-foreground sm:text-sm'>{label}</div>
+      <div className='min-w-0 [overflow-wrap:anywhere] break-words'>
+        {children}
+      </div>
     </div>
   )
 }
@@ -45,7 +80,7 @@ export function Meter({
   gate,
 }: {
   label: string
-  value: number
+  value: number | null
   hint?: string
   kind?: 'used' | 'remain'
   /** 闸线百分比（0–100），到这里写成受限并切号。 */
@@ -79,7 +114,7 @@ export function Meter({
       <div className='flex items-baseline justify-between gap-2'>
         <span className='text-xs text-muted-foreground'>{label}</span>
         <span className='text-sm font-semibold tabular-nums'>
-          {p.toFixed(0)}%
+          {value == null ? '—' : `${p.toFixed(0)}%`}
           {gate != null ? (
             <span className='ml-1 text-[11px] font-normal text-muted-foreground'>
               / 闸 {Math.round(gate)}%
@@ -88,7 +123,11 @@ export function Meter({
         </span>
       </div>
       <div className='relative'>
-        <Progress value={p} className='h-1.5' indicatorClassName={bar} />
+        {value == null ? (
+          <div aria-hidden className='h-1.5 rounded-full bg-muted' />
+        ) : (
+          <Progress value={p} className='h-1.5' indicatorClassName={bar} />
+        )}
         {gate != null ? (
           <span
             aria-hidden
@@ -130,112 +169,5 @@ export function ResetAt({ value, now }: { value: unknown; now: number }) {
       {new Date(at).toLocaleString()}
       {cd ? <span className='ml-1.5 text-muted-foreground'>· {cd}</span> : null}
     </span>
-  )
-}
-
-export function UtilCard({
-  label,
-  value,
-  hint,
-}: {
-  label: string
-  value: number
-  hint?: string
-}) {
-  const tone =
-    value >= 100
-      ? 'bg-destructive'
-      : value >= 85
-        ? 'bg-amber-500'
-        : 'bg-primary'
-  return (
-    <Card>
-      <CardHeader className='pb-2'>
-        <CardTitle className='text-sm font-medium text-muted-foreground'>
-          {label}
-        </CardTitle>
-      </CardHeader>
-      <CardContent className='space-y-2'>
-        <div className='text-2xl font-semibold tabular-nums'>
-          {value.toFixed(0)}%
-        </div>
-        <Progress
-          value={Math.min(100, value)}
-          className='h-1.5'
-          indicatorClassName={tone}
-        />
-        {hint ? <p className='text-xs text-muted-foreground'>{hint}</p> : null}
-      </CardContent>
-    </Card>
-  )
-}
-
-export function MoneyCard({
-  label,
-  amount,
-  hint,
-}: {
-  label: string
-  amount: number
-  hint?: string
-}) {
-  return (
-    <Card>
-      <CardHeader className='pb-2'>
-        <CardTitle className='text-sm font-medium text-muted-foreground'>
-          {label}
-        </CardTitle>
-      </CardHeader>
-      <CardContent className='space-y-2'>
-        <div className='text-2xl font-semibold text-[color:var(--status-ok)] tabular-nums'>
-          {fmtUsd(amount, 2)}
-        </div>
-        <p className='text-xs text-muted-foreground'>{hint || '官方价'}</p>
-      </CardContent>
-    </Card>
-  )
-}
-
-/** Fable 配额小卡片。`usedPct` 非空画进度条，为空画徽标。对齐 index.html 的 `vdFableStat`/`fableCard`。 */
-export function FableCard({
-  vm,
-  dashRouting,
-}: {
-  vm: Vm
-  dashRouting: Dashboard | undefined
-}) {
-  const info = fableCardInfo(vm, fableCap(dashRouting))
-  return (
-    <Card>
-      <CardHeader className='pb-2'>
-        <CardTitle className='text-sm font-medium text-muted-foreground'>
-          Fable
-        </CardTitle>
-      </CardHeader>
-      <CardContent className='space-y-2'>
-        {info.usedPct != null ? (
-          <>
-            <div
-              className='text-2xl font-semibold tabular-nums'
-              style={{ color: statusColorForPct(info.usedPct) }}
-            >
-              {Math.max(0, 100 - info.usedPct).toFixed(0)}%
-            </div>
-            <Progress
-              value={Math.min(100, info.usedPct)}
-              className='h-1.5'
-              indicatorClassName='bg-primary'
-            />
-          </>
-        ) : (
-          <div className='text-lg font-semibold'>{info.badgeText}</div>
-        )}
-        <p className='text-xs text-muted-foreground'>
-          {info.usedPct != null
-            ? `用 ${info.usedPct.toFixed(1)}%${info.reset ? ' · ' + fmtReset(info.reset) : ''}`
-            : info.bits.join(' · ')}
-        </p>
-      </CardContent>
-    </Card>
   )
 }

@@ -1,6 +1,6 @@
 # 托管节点内核排障与验收
 
-适用基线：v1.4.121 的 Linux 集群节点。旧控制面、KVM 和 macOS 的安装合同可能不同；先核对实际部署版本与运行时。本文的请求示例需要已认证、具备目标槽管理权限的面板会话，`<VM_ID>` / `<NODE_ID>` 是待替换的目标标识。
+适用基线：v1.5（`v1.5.006+`，默认 CRAG `5.0.0`）的 Linux 集群节点。旧控制面、KVM 和 macOS 的安装合同可能不同；先核对实际部署版本与运行时。本文的请求示例需要已认证、具备目标槽管理权限的面板会话，`<VM_ID>` / `<NODE_ID>` 是待替换的目标标识。
 
 ## 先确定错误发生在哪一层
 
@@ -34,7 +34,7 @@ Content-Type: application/json
 
 首次 CRAG 下载优先信任已验证出厂包的发行公钥；没有有效出厂包时，必须有可信部署随附的 `deploy/payload.json` 固定公钥摘要。下载包自带公钥不能作为自己的首次信任锚。缺少可信锚时，使用包含配套元数据的正式控制面发行物；不要手工接受下载包中的公钥、跳过签名或放宽归档路径检查。
 
-v1.4.121 已支持上述空缓存初始化及正式包的 `unpack-note.md` 成员。遇到旧版本报错，应先确认部署的消费端实现和元数据，不能只替换一个新版 shell 脚本；也不应对最新版重复回补已经存在的逻辑。
+自 `v1.4.121` 起（含当前 v1.5 基线）已支持上述空缓存初始化及正式包的 `unpack-note.md` 成员。遇到旧版本报错，应先确认部署的消费端实现和元数据，不能只替换一个新版 shell 脚本；也不应对最新版重复回补已经存在的逻辑。
 
 当前 Docker 槽镜像允许 CRAG 包不存在，但发现损坏包时仍会拒绝。KVM 的双内核预装合同即使选择 cli-node 也要求完整 CRAG 包；这是包完整性要求，不代表 cli-node 需要 CRAG 付费授权。不要把 Docker 的可选包行为直接套到 KVM，详见 [KVM 原生 CRAG](crag-kvm.md)。
 
@@ -86,3 +86,18 @@ HTTP 200 仍可能包含失败项。必须检查 `data.ok`、`data.failed_count`
 | `kernel_start_failed` / `stopped: true` | 核对实际节点状态、内核错误和失败阶段，单独验收恢复启动 |
 
 源码核验入口：[下载信任与缓存](../src/lib/admin/kernel-catalog.mjs)、[安装与恢复](../src/lib/vm/kernel-install.mjs)、[远端镜像资源](../src/lib/cluster/slot-image.mjs)、[下发与凭据协调](../src/lib/cluster/remote-slot-files.mjs)、[普通终端入口](../src/lib/vm/slot-shell.mjs)。
+
+### Windows Docker Desktop / WSL2：新 Claude Docker 槽的运行目录
+
+若 `vms/` 绑定在 Windows 磁盘（容器内为 9p），给控制面单独挂载 Linux 命名卷。例如在现有 Compose override 中追加：
+
+```yaml
+services:
+  vm2api:
+    volumes:
+      - slot_runtime:/opt/vm2api/run
+volumes:
+  slot_runtime:
+```
+
+如果 `run/` 已有专用 Linux 卷，继续使用原卷，**不要覆盖或更换它**。新建的本地 Claude CRAG Docker 槽把运行路径记为 `run/slots/<id>/`，用于授权文件和 worker/kernel 套接字。已有槽、显式指定的 `KIN_SLOT_RUN_ROOT`、KVM 和远程节点不迁移。这个设置不兑换席位，也不替代授权校验。

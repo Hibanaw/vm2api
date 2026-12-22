@@ -1,13 +1,18 @@
+import { useEffect, useState } from 'react'
 import {
   AlertCircle,
   Bug,
   Calendar,
   CalendarDays,
   RefreshCw,
+  Search,
+  X,
   XCircle,
   type LucideIcon,
 } from 'lucide-react'
+import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
 import type { LogsFilterState } from '../search'
 import { detectQuickTimePreset, getQuickTimeRange } from './time-range'
 
@@ -26,10 +31,24 @@ type Preset = {
 export function QuickFiltersBar({
   filters,
   onChange,
+  onSubmit,
 }: {
   filters: LogsFilterState
   onChange: (filters: LogsFilterState) => void
+  onSubmit?: (filters: LogsFilterState) => void
 }) {
+  const [searchTerm, setSearchTerm] = useState(filters.q ?? '')
+  useEffect(() => {
+    setSearchTerm(filters.q ?? '')
+  }, [filters.q])
+  useEffect(() => {
+    const trimmed = searchTerm.trim() || undefined
+    if (trimmed === (filters.q?.trim() || undefined)) return
+    const timer = window.setTimeout(() => {
+      onChange({ ...filters, q: trimmed })
+    }, 300)
+    return () => window.clearTimeout(timer)
+  }, [searchTerm, filters, onChange])
   const timePreset = detectQuickTimePreset(filters.startTime, filters.endTime)
   const clearTime = { ...filters, startTime: undefined, endTime: undefined }
   const timeGroup: Preset[] = (['today', 'this-week'] as const).map((id) => ({
@@ -111,6 +130,41 @@ export function QuickFiltersBar({
           })}
         </div>
       ))}
+      <search className='relative w-full min-w-0 basis-full sm:ml-auto sm:w-auto sm:max-w-[320px] sm:min-w-[220px] sm:flex-1 sm:basis-auto'>
+        <Search
+          className='pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground'
+          aria-hidden='true'
+        />
+        <Input
+          type='search'
+          value={searchTerm}
+          onChange={(event) => setSearchTerm(event.target.value)}
+          onKeyDown={(event) => {
+            if (onSubmit && consumeSubmitEnter(event)) {
+              const trimmed = searchTerm.trim() || undefined
+              const next = { ...filters, q: trimmed }
+              onChange(next)
+              onSubmit(next)
+            }
+          }}
+          placeholder='搜索路径 / request_id / 错误码 / 报错信息'
+          aria-label='全文搜索日志'
+          className='h-9 pr-8 pl-8 text-xs sm:h-8'
+        />
+        {searchTerm ? (
+          <button
+            type='button'
+            aria-label='清空关键词'
+            onClick={() => {
+              setSearchTerm('')
+              onChange({ ...filters, q: undefined })
+            }}
+            className='absolute top-1/2 right-1 inline-flex size-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded-sm text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:-inset-2.5'
+          >
+            <X className='h-3.5 w-3.5' aria-hidden='true' />
+          </button>
+        ) : null}
+      </search>
     </div>
   )
 }

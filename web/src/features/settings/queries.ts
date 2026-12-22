@@ -1,10 +1,13 @@
-import { queryOptions } from '@tanstack/react-query'
+import { keepPreviousData, queryOptions } from '@tanstack/react-query'
 import type {
   BackupConfigPayload,
   BackupsPayload,
+  NotifyDeliveriesPayload,
+  NotifyEfficiencyPayload,
   NotifyStatus,
 } from '@/types/panel-routing'
 import { api } from '@/lib/api'
+import type { RoutingSaveResult } from './routing-draft'
 
 export type ChangelogEntry = {
   version: string
@@ -30,7 +33,13 @@ export type ReleaseStatus = {
   notes: string
   changelog: ChangelogEntry[]
   needs_wrap_cli_sync: boolean
+  db_engine?: string
+  pg_migration_required?: boolean
+  pg_only_min_version?: string
+  sqlite_last_tag?: string
   upgrade_command: string
+  migrate_pg_command?: string
+  keep_sqlite_command?: string
   check_command: string
   repo: string
   source_error?: string | null
@@ -59,10 +68,57 @@ export function routingQueryOptions() {
   })
 }
 
+export function updatePanelRouting(body: Record<string, unknown>) {
+  return api<RoutingSaveResult>('/api/panel/routing', {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  })
+}
+
 export function notifyQueryOptions() {
   return queryOptions({
     queryKey: ['panel', 'notify'] as const,
     queryFn: () => api<NotifyStatus>('/api/panel/notify'),
+  })
+}
+
+export function notifyEfficiencyQueryOptions(
+  range: '24h' | '7d' | '30d' = '24h'
+) {
+  return queryOptions({
+    queryKey: ['panel', 'notify', 'efficiency', range] as const,
+    queryFn: () =>
+      api<NotifyEfficiencyPayload>(
+        `/api/panel/notify/efficiency?range=${encodeURIComponent(range)}`
+      ),
+    placeholderData: keepPreviousData,
+  })
+}
+
+export function notifyDeliveriesQueryOptions(
+  params: {
+    decision?: string
+    category?: string
+    channel?: string
+    limit?: number
+    cursor?: string
+  } = {}
+) {
+  return queryOptions({
+    queryKey: ['panel', 'notify', 'deliveries', params] as const,
+    queryFn: () => {
+      const qs = new URLSearchParams()
+      if (params.decision) qs.set('decision', params.decision)
+      if (params.category) qs.set('category', params.category)
+      if (params.channel) qs.set('channel', params.channel)
+      if (params.limit) qs.set('limit', String(params.limit))
+      if (params.cursor) qs.set('cursor', params.cursor)
+      const suffix = qs.toString() ? `?${qs.toString()}` : ''
+      return api<NotifyDeliveriesPayload>(
+        `/api/panel/notify/deliveries${suffix}`
+      )
+    },
+    placeholderData: keepPreviousData,
   })
 }
 
@@ -102,16 +158,46 @@ export function changelogQueryOptions() {
   })
 }
 
-export type HealthSnapshotView = {
+export type HealthProbePlatform = 'anthropic' | 'openai' | 'google'
+
+export type HealthCatalogModel = {
+  id: string
+  label: string
+  family?: string
+  online?: boolean
+  probe_id?: string
+}
+
+export type HealthModelSnapshotView = {
   ok: boolean
   at: string | null
   stale: boolean
   vm_id: string | null
   model: string | null
+  message_id?: string | null
+  text?: string | null
+  status?: number
   error: string | null
+  last_error?: string | null
+  last_failed_at?: string | null
+  duration_ms?: number | null
   age_ms: number | null
   next_at?: string | null
   cache_ttl_sec?: number
+}
+
+export type HealthSnapshotView = HealthModelSnapshotView & {
+  platform?: HealthProbePlatform
+  enabled?: boolean
+  realtime_probe?: boolean
+  cache_default_enabled?: boolean
+  all_models?: boolean
+  probing?: boolean
+  total_models?: number
+  ok_models?: number
+  failed_models?: number
+  stale_models?: number
+  models?: HealthModelSnapshotView[]
 }
 
 export type HealthProbePayload = {
@@ -120,8 +206,10 @@ export type HealthProbePayload = {
   snapshots: {
     anthropic: HealthSnapshotView
     openai: HealthSnapshotView
+    google?: HealthSnapshotView
     gemini?: HealthSnapshotView
   } | null
+  catalog?: Partial<Record<HealthProbePlatform, HealthCatalogModel[]>>
 }
 
 export function healthProbeQueryOptions() {
@@ -129,14 +217,21 @@ export function healthProbeQueryOptions() {
     queryKey: ['panel', 'health-probe'] as const,
     queryFn: () => api<HealthProbePayload>('/api/panel/health-probe'),
     refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
   })
 }
 
-export function runHealthProbe(platform: 'all' | 'gemini' = 'all') {
+export function runHealthProbe(
+  platform: 'all' | HealthProbePlatform | 'gemini' = 'all',
+  model?: string
+) {
   return api<HealthProbePayload>('/api/panel/health-probe', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ platform }),
+    body: JSON.stringify({
+      platform,
+      ...(model ? { model } : {}),
+    }),
   })
 }
 
@@ -176,9 +271,9 @@ export type GeminiDaemonShardView = {
   capacity: number
   account_count: number
   account_ids: string[]
-  active_slots: number
-  idle_slots: number
-  total_slots: number
+  active_slots: number | null
+  idle_slots: number | null
+  total_slots: number | null
   circuit_open_accounts: number
   shm_enabled: boolean
   shm_ring_stats: GeminiShmRingStats | null
@@ -196,8 +291,8 @@ export type GeminiDaemonStatus = {
   planned_shards?: number
   authorized_oauth_accounts?: number
   total_accounts?: number
-  total_active_slots?: number
-  total_idle_slots?: number
+  total_active_slots?: number | null
+  total_idle_slots?: number | null
   shm_ring_stats?: GeminiShmRingStats | null
   shards: GeminiDaemonShardView[]
 }
@@ -207,5 +302,29 @@ export function geminiDaemonStatusQueryOptions() {
     queryKey: ['panel', 'gemini', 'daemon-status'] as const,
     queryFn: () => api<GeminiDaemonStatus>('/api/panel/gemini/daemon-status'),
     refetchInterval: 15_000,
+    refetchIntervalInBackground: false,
+  })
+}
+
+export type GeminiConfig = {
+  ok?: boolean
+  telemetry_enabled: boolean
+  default_platform?: string
+  fallback_geos?: string[]
+}
+
+export const GEMINI_CONFIG_KEY = ['panel', 'gemini', 'config'] as const
+
+export function geminiConfigQueryOptions() {
+  return queryOptions({
+    queryKey: GEMINI_CONFIG_KEY,
+    queryFn: () => api<GeminiConfig>('/api/panel/gemini/config'),
+  })
+}
+
+export function patchGeminiConfig(telemetry_enabled: boolean) {
+  return api<GeminiConfig>('/api/panel/gemini/config', {
+    method: 'PATCH',
+    body: JSON.stringify({ telemetry_enabled }),
   })
 }

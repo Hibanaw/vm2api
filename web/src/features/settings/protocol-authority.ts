@@ -1,20 +1,26 @@
 import {
+  DEFAULT_COUNT_TOKENS_MODE,
   SESSION_IDLE_TTL_SECONDS_DEFAULT,
   SESSION_IDLE_TTL_SECONDS_MAX,
   SESSION_IDLE_TTL_SECONDS_MIN,
+  TOOL_RESULT_PRUNE_CACHE_MIB_DEFAULT,
+  TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS,
+  type CountTokensMode,
+  type ToolResultPruneCacheMib,
 } from '@/types/panel-routing'
-import type { Vm } from '@/types/panel-vm'
-import { patchVm, type VmPatch } from '@/lib/api'
-import { isCodexVm } from '@/lib/vm-kind'
 
-export type ProtocolSlot = {
-  id: string
-  persona_preset?: string | null
-  inference_engine?: string | null
-  platform?: string | null
-  family?: string | null
-  kind?: string | null
-  codex_kernel?: boolean
+/** `routing.compatibility.count_tokens`：缺省开，只有显式 false 才关。 */
+export function countTokensEnabledFromCompat(
+  compat: Record<string, unknown> | undefined
+): boolean {
+  return compat?.count_tokens !== false
+}
+
+/** `routing.compatibility.count_tokens_mode`：固定 local，兼容旧值 calibrated / passthrough 并保存归一化。 */
+export function countTokensModeFromCompat(
+  _compat: Record<string, unknown> | undefined
+): CountTokensMode {
+  return DEFAULT_COUNT_TOKENS_MODE
 }
 
 /** `routing.compatibility.cch_enabled`：缺省开，只有显式 false 才关。 */
@@ -39,6 +45,27 @@ export function thinkingDisplayFromCompat(
     : 'summarized'
 }
 
+/** `routing.compatibility.preserve_pruned_tool_results`：缺省关，显式 true 才开。 */
+export function preservePrunedToolResultsFromCompat(
+  compat: Record<string, unknown> | undefined
+): boolean {
+  return compat?.preserve_pruned_tool_results === true
+}
+
+/** `routing.compatibility.tool_result_prune_cache_mib`：16 / 32 / 64 / 128，缺省 32。 */
+export function toolResultPruneCacheMibFromCompat(
+  compat: Record<string, unknown> | undefined
+): ToolResultPruneCacheMib {
+  const value = compat?.tool_result_prune_cache_mib
+  if (
+    typeof value === 'number' &&
+    (TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS as readonly number[]).includes(value)
+  ) {
+    return value as ToolResultPruneCacheMib
+  }
+  return TOOL_RESULT_PRUNE_CACHE_MIB_DEFAULT
+}
+
 /** `routing.inference.session_idle_ttl_seconds`：kernel 原生 sticky 槽空闲，默认 600。 */
 export function sessionIdleTtlFromInference(
   inference: Record<string, unknown> | undefined
@@ -52,35 +79,4 @@ export function sessionIdleTtlFromInference(
     return SESSION_IDLE_TTL_SECONDS_DEFAULT
   }
   return n
-}
-
-/** 槽位显式 persona 会盖掉 system提示词。空 PATCH 表示跟随全局。
- * 不在每次协议保存时清 inference_engine：那会触发 rust 重建，wrap 未同步就 config_missing。
- */
-export function protocolInheritPatch(vm: ProtocolSlot): VmPatch | null {
-  if (isCodexVm(vm as Vm)) return null
-  if (!String(vm.persona_preset ?? '').trim()) return null
-  return { persona_preset: '' }
-}
-
-export async function inheritProtocolOnSlots(
-  vms: ProtocolSlot[],
-  apply: (id: string, body: VmPatch) => Promise<unknown> = patchVm
-): Promise<{ changed: number; errors: { id: string; message: string }[] }> {
-  let changed = 0
-  const errors: { id: string; message: string }[] = []
-  for (const vm of vms) {
-    const patch = protocolInheritPatch(vm)
-    if (!patch) continue
-    try {
-      await apply(vm.id, patch)
-      changed += 1
-    } catch (error) {
-      errors.push({
-        id: vm.id,
-        message: error instanceof Error ? error.message : String(error),
-      })
-    }
-  }
-  return { changed, errors }
 }

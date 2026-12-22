@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   ApiError,
+  api,
   cragDeviceApi,
   loginRequest,
   loginTotpRequest,
@@ -8,6 +9,8 @@ import {
   panelFetch,
 } from './api'
 import {
+  LS_TOKEN,
+  LS_USER,
   hasSession,
   onPanelSessionExpired,
   sessionToken,
@@ -94,6 +97,64 @@ describe('panelFetch 401', () => {
     expect(res.status).toBe(401)
     expect(hasSession()).toBe(true)
     expect(expired).not.toHaveBeenCalled()
+  })
+
+  it('returns 2xx write data when token rotates for the same account while POST is in flight', async () => {
+    const values = installBrowser()
+    setSession('token-a', 'alice')
+    let resolvePost!: (res: Response) => void
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolvePost = resolve
+        })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const inflight = api<{ id: string; key: string }>('/api/panel/api-keys', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'same-account-key' }),
+    })
+
+    // Another tab re-logs in as the same account and rotates localStorage token.
+    values.set(LS_TOKEN, 'token-b')
+    values.set(LS_USER, 'alice')
+
+    resolvePost(
+      Response.json({
+        ok: true,
+        data: { id: 'k-1', key: 'sk-vm-created' },
+      })
+    )
+
+    await expect(inflight).resolves.toEqual({
+      id: 'k-1',
+      key: 'sk-vm-created',
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('returns 2xx read data when token rotates for the same account while GET is in flight', async () => {
+    const values = installBrowser()
+    setSession('token-a', 'alice')
+    let resolveGet!: (res: Response) => void
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveGet = resolve
+        })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const inflight = api<{ keys: Array<{ id: string }> }>('/api/panel/api-keys')
+
+    values.set(LS_TOKEN, 'token-b')
+    values.set(LS_USER, 'alice')
+
+    resolveGet(Response.json({ ok: true, data: { keys: [{ id: 'k-1' }] } }))
+
+    await expect(inflight).resolves.toEqual({ keys: [{ id: 'k-1' }] })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -225,6 +286,75 @@ describe('two-step sign-in', () => {
   })
 })
 
+describe('没有 message 的失败响应', () => {
+  beforeEach(() => {
+    installBrowser()
+    setSession('kin-panel-test-token')
+  })
+
+  afterEach(() => vi.unstubAllGlobals())
+
+  function stubStatus(status: number, body = '{}', statusText?: string) {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(body, {
+            status,
+            ...(statusText === undefined ? {} : { statusText }),
+          })
+      )
+    )
+  }
+
+  it('带出状态码，不再只说一句「请求失败」', async () => {
+    // HTTP/2 下 `statusText` 恒为空串，状态码是唯一剩下的线索。
+    stubStatus(502)
+    await expect(api('/api/panel/vms/v1/oauth/exchange-code')).rejects.toThrow(
+      '请求失败 (502)'
+    )
+  })
+
+  it('网关返回 HTML 错误页时同样能看出状态码', async () => {
+    // 反代 / WAF 拦截时响应体不是 JSON，`res.json()` 退化成 `{}`；状态码
+    // 是此时唯一能把网关拦截和后端业务错误分开的依据。
+    stubStatus(403, '<!DOCTYPE html><title>403 Forbidden</title>')
+    await expect(api('/api/panel/vms/v1/oauth/exchange-code')).rejects.toThrow(
+      '请求失败 (403)'
+    )
+  })
+
+  it('保留 statusText 并补上状态码', async () => {
+    stubStatus(504, '{}', 'Gateway Timeout')
+    await expect(api('/api/panel/vms/v1/oauth/exchange-code')).rejects.toThrow(
+      '请求失败 (504 Gateway Timeout)'
+    )
+  })
+
+  it('2xx 的 ok:false envelope 报出那个 2xx', async () => {
+    stubStatus(200, JSON.stringify({ ok: false }))
+    await expect(api('/api/panel/vms/v1')).rejects.toThrow('请求失败 (200)')
+  })
+
+  it('后端给了 message 就不动它', async () => {
+    stubStatus(
+      400,
+      JSON.stringify({
+        ok: false,
+        error: { code: 'proxy_required', message: '虚拟机未绑定 SOCKS5' },
+      })
+    )
+    await expect(api('/api/panel/vms/v1/oauth/exchange-code')).rejects.toThrow(
+      '虚拟机未绑定 SOCKS5'
+    )
+  })
+
+  it('cragDeviceApi 走同一套兜底', async () => {
+    stubStatus(502)
+    await expect(cragDeviceApi('/orders')).rejects.toThrow('请求失败 (502)')
+  })
+})
+
 describe('CRAG device checkout', () => {
   afterEach(() => vi.unstubAllGlobals())
 
@@ -246,9 +376,119 @@ describe('CRAG device checkout', () => {
         {
           credentials: 'same-origin',
           cache: 'no-store',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {},
         },
       ])
     }
+  })
+
+  it('sets Content-Type on cragDeviceApi only when sending a JSON body and keeps custom headers', async () => {
+    installBrowser()
+    const fetchMock = vi.fn(async () => Response.json({ ok: true, data: {} }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await cragDeviceApi('/orders', {
+      method: 'POST',
+      headers: { 'X-Device-Trace': 't1' },
+      body: JSON.stringify({ plan: 'starter' }),
+    })
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/panel/crag-shop/device/orders',
+      expect.objectContaining({
+        method: 'POST',
+        headers: {
+          'X-Device-Trace': 't1',
+          'Content-Type': 'application/json',
+        },
+      })
+    )
+  })
+})
+
+describe('request Content-Type header', () => {
+  beforeEach(() => {
+    installBrowser()
+    setSession('kin-panel-test-token')
+  })
+
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('omits Content-Type for bodyless requests and sets it for non-empty JSON string bodies', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) =>
+      Response.json({ ok: true, data: {} })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    await panelFetch('/api/panel/me')
+    await panelFetch('/api/panel/logout', { method: 'POST' })
+    await panelFetch('/api/panel/empty', { method: 'POST', body: '' })
+    await panelFetch('/api/panel/vms/v1', {
+      method: 'PATCH',
+      body: JSON.stringify({ name: 'slot-1' }),
+    })
+
+    expect(fetchMock.mock.calls[0]?.[1]?.headers).toEqual({
+      Authorization: 'Bearer kin-panel-test-token',
+    })
+    expect(fetchMock.mock.calls[1]?.[1]?.headers).toEqual({
+      Authorization: 'Bearer kin-panel-test-token',
+    })
+    expect(fetchMock.mock.calls[2]?.[1]?.headers).toEqual({
+      Authorization: 'Bearer kin-panel-test-token',
+    })
+    expect(fetchMock.mock.calls[3]?.[1]?.headers).toEqual({
+      Authorization: 'Bearer kin-panel-test-token',
+      'Content-Type': 'application/json',
+    })
+  })
+
+  it('skips Content-Type for FormData/Blob and respects caller-supplied headers case-insensitively', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) =>
+      Response.json({ ok: true, data: {} })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const form = new FormData()
+    form.append('file', 'abc')
+    await panelFetch('/api/panel/upload-form', { method: 'POST', body: form })
+    await panelFetch('/api/panel/upload-blob', {
+      method: 'POST',
+      body: new Blob(['raw']),
+    })
+    await panelFetch('/api/panel/raw-object', {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: 'hello',
+    })
+    await panelFetch('/api/panel/raw-headers', {
+      method: 'POST',
+      headers: new Headers({ 'Content-Type': 'text/csv' }),
+      body: 'a,b',
+    })
+    await panelFetch('/api/panel/raw-tuples', {
+      method: 'POST',
+      headers: [['Content-Type', 'application/ndjson']],
+      body: '{}',
+    })
+
+    expect(fetchMock.mock.calls[0]?.[1]?.headers).toEqual({
+      Authorization: 'Bearer kin-panel-test-token',
+    })
+    expect(fetchMock.mock.calls[1]?.[1]?.headers).toEqual({
+      Authorization: 'Bearer kin-panel-test-token',
+    })
+    expect(fetchMock.mock.calls[2]?.[1]?.headers).toEqual({
+      Authorization: 'Bearer kin-panel-test-token',
+      'content-type': 'text/plain',
+    })
+    expect(fetchMock.mock.calls[3]?.[1]?.headers).toEqual({
+      Authorization: 'Bearer kin-panel-test-token',
+      'content-type': 'text/csv',
+    })
+    expect(fetchMock.mock.calls[4]?.[1]?.headers).toEqual({
+      Authorization: 'Bearer kin-panel-test-token',
+      'Content-Type': 'application/ndjson',
+    })
   })
 })

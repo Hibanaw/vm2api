@@ -1,3 +1,4 @@
+import { useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { VIEW_DESCRIPTIONS, VIEW_TITLES } from '@/config/nav'
@@ -11,19 +12,22 @@ import {
   ShieldCheck,
 } from 'lucide-react'
 import { fmtNum, pct } from '@/lib/format'
-import { opsSince } from '@/lib/ops-window'
 import {
-  accountStatus,
+  MAIN_POOL_LABELS,
+  MAIN_POOL_ORDER,
   accountUsable,
   healthScore,
+  mainPoolCounts,
   vmBuckets,
   vmRunning,
 } from '@/lib/vm-status'
 import { cacheHitPct } from '@/lib/vm-usage'
+import { useNow } from '@/hooks/use-now'
 import { Card, CardContent } from '@/components/ui/card'
 import { PageHeader } from '@/components/page-header'
 import { QueryGate } from '@/components/query-gate'
-import { logStatsQueryOptions } from '@/features/logs/queries'
+import { meQueryOptions } from '@/features/auth/queries'
+import { geminiInventoryOptions } from '@/features/import/gemini-operations'
 import { ErrorCollectionSummary } from '@/features/overview/error-collection-summary'
 import {
   HealthBar,
@@ -34,105 +38,83 @@ import { HostColumn } from '@/features/overview/host-column'
 import { KpiCard } from '@/features/overview/kpi-card'
 import { OverviewSkeleton } from '@/features/overview/overview-skeleton'
 import { PoolQuota } from '@/features/overview/pool-quota'
-import {
-  dashboardQueryOptions,
-  usageQueryOptions,
-} from '@/features/overview/queries'
+import { dashboardQueryOptions } from '@/features/overview/queries'
 import { TrafficOps } from '@/features/overview/traffic-ops'
+import { geminiSlot } from '@/features/vm/gemini-slot'
 
 type AlertTone = 'caution' | 'warn' | 'bad'
+type AlertTarget = '/import' | '/logs' | '/vm'
 
-function AlertChip({
-  t,
-  to,
-  tone,
-}: {
-  t: string
-  to: '/import' | '/cluster' | '/overview' | '/logs' | '/vm'
-  tone: AlertTone
-}) {
-  return (
-    <Link
-      to={to}
-      search={to === '/logs' ? { kind: 'error' } : undefined}
-      className='inline-flex items-center gap-1 rounded-full border px-2.5 py-1.5 text-xs font-medium transition-opacity hover:opacity-80'
-      style={{
-        color: `var(--status-${tone})`,
-        backgroundColor: `var(--status-${tone}-bg)`,
-        borderColor: `var(--status-${tone})`,
-      }}
-    >
-      {t}
-      <ChevronRight className='size-3 opacity-70' aria-hidden />
-    </Link>
-  )
-}
+const EMPTY_VMS: Vm[] = []
+const kpiSub = (text: React.ReactNode) => (
+  <small className='ml-1 text-[13px] font-medium text-muted-foreground'>
+    {text}
+  </small>
+)
 
 export function OverviewPage() {
   const dash = useQuery(dashboardQueryOptions())
-  const usage = useQuery(usageQueryOptions())
-  const since = opsSince('1h')
-  const stats = useQuery(logStatsQueryOptions(since))
+  const me = useQuery(meQueryOptions())
+  const isAdmin = me.data?.role === 'admin'
+  const gemini = useQuery({
+    ...geminiInventoryOptions(),
+    enabled: isAdmin,
+    // 总览页只需与 dashboard 一致的 staleTime 驱动，无需 1.5s/5s 高频轮询。
+    refetchInterval: false,
+  })
   const d = dash.data || {}
-  const vms: Vm[] = d.vms || []
+  const vms: Vm[] = d.vms ?? EMPTY_VMS
   const summary = (d.summary || {}) as Record<string, unknown>
-  const totals = (usage.data?.totals || {}) as Record<string, unknown>
   const gstat = (d.gateway_stats || {}) as Record<string, unknown>
-  const running = vms.filter(vmRunning).length
-  const withToken = vms.filter((v) => v.has_token).length
+  const { running, withToken } = useMemo(() => {
+    let running = 0
+    let withToken = 0
+    for (const v of vms) {
+      if (vmRunning(v)) running += 1
+      if (v.has_token) withToken += 1
+    }
+    return { running, withToken }
+  }, [vms])
   const available = vms.filter((v) => v.has_token && accountUsable(v)).length
-  // 口径对齐 index.html:3364-3365 —— 按后端 availability 的 `key` 归并，
-  // 不能比对 `.cls`：cls 是归一化后的三色调（ok/caution/warn/bad/off/none），
-  // 会把 index.html 明确区分的 cool/quota/sessions 三个 key 混在一起统计，
-  // 导致这两条告警在 availability 走后端 key 路径时被漏计。
-  const warned = vms.filter((v) =>
-    ['caution', 'cool'].includes(accountStatus(v).key)
-  ).length
-  const limited = vms.filter((v) =>
-    ['warn', 'quota'].includes(accountStatus(v).key)
-  ).length
-  const noToken = vms.filter((v) => !v.has_token).length
-  const tokensIn = Number(totals.tokens_in ?? summary.tokens_in ?? 0)
-  const tokensOut = Number(totals.tokens_out ?? summary.tokens_out ?? 0)
-  const reqs = Number(totals.requests ?? summary.requests ?? 0)
-  const peak5 = pct(summary.peak_5h ?? totals.peak_5h)
+  const tokensIn = Number(summary.tokens_in ?? 0)
+  const tokensOut = Number(summary.tokens_out ?? 0)
+  const reqs = Number(summary.requests ?? 0)
+  const peak5 = pct(summary.peak_5h)
   const errs = Number(gstat.errors || 0)
   const buckets = vmBuckets(vms)
+  const geminiSlots: Vm[] =
+    isAdmin && gemini.data?.available
+      ? gemini.data.environments.map((environment) =>
+          geminiSlot(environment, gemini.data)
+        )
+      : EMPTY_VMS
+  const poolCounts = mainPoolCounts([...vms, ...geminiSlots])
+  const now = useNow()
   const score = healthScore(vms)
-  const cacheHitRate = summary.cache_hit_rate as number | null | undefined
+  const fableCool = vms.filter(
+    (v) => v.fable_cooldown_until && Number(v.fable_cooldown_until) > now
+  ).length
   const cachePct =
-    cacheHitRate != null
-      ? cacheHitRate * 100
+    summary.cache_hit_rate != null
+      ? Number(summary.cache_hit_rate) * 100
       : cacheHitPct(
           tokensIn,
-          summary.cache_read_tokens as number | undefined,
-          summary.cache_creation_tokens as number | undefined
+          summary.cache_read_tokens,
+          summary.cache_creation_tokens
         )
 
-  // `currentOps()` 等价逻辑：优先 request-logs/stats 的 window，回落 dashboard.ops。
-  const statsWindow = stats.data?.window
-  const ops: OpsWindow | undefined =
-    statsWindow && (statsWindow.error || statsWindow.requests != null)
-      ? statsWindow
-      : d.ops
+  // `/api/panel/dashboard` 已返回近 1 小时 `ops` 与 `muted_error_classes`，避免重复拉取 `/request-logs/stats`。
+  const ops: OpsWindow | undefined = d.ops
+  const serverMuted = d.muted_error_classes
 
-  const serverMuted = stats.data?.muted_error_classes
-
-  const fableCool = vms.filter(
-    (v) => v.fable_cooldown_until && Number(v.fable_cooldown_until) > Date.now()
-  ).length
   const alerts: {
     t: string
-    to: '/import' | '/cluster' | '/overview' | '/logs' | '/vm'
+    to: AlertTarget
     tone: AlertTone
   }[] = []
   if (available === 0 && withToken)
     alerts.push({ t: '无可用账号', to: '/import', tone: 'bad' })
-  if (warned > 0)
-    alerts.push({ t: `${warned} 警告`, to: '/vm', tone: 'caution' })
-  if (limited > 0)
-    alerts.push({ t: `${limited} 限制`, to: '/vm', tone: 'warn' })
-  if (noToken > 0 && withToken === 0)
+  if (vms.length > 0 && withToken === 0)
     alerts.push({ t: '无凭证', to: '/import', tone: 'bad' })
   if (fableCool > 0)
     alerts.push({
@@ -156,9 +138,35 @@ export function OverviewPage() {
           <Card className='shadow-none'>
             <CardContent className='flex flex-wrap items-center gap-6 pt-6'>
               <HealthDonut score={score} label='健康' />
-              <div className='min-w-0 flex-1 space-y-2.5'>
+              <div className='min-w-[min(100%,15rem)] flex-1 space-y-2.5'>
                 <HealthBar buckets={buckets} total={vms.length} />
                 <HealthLegend buckets={buckets} />
+                <div
+                  className='flex flex-wrap items-center gap-2 text-[11.5px] text-muted-foreground'
+                  aria-label='三主池二态汇总'
+                >
+                  {MAIN_POOL_ORDER.map((pool) => {
+                    const pc = poolCounts[pool]
+                    return (
+                      <span
+                        key={pool}
+                        className='inline-flex items-center gap-1.5 rounded-md border bg-muted/30 px-2 py-0.5 tabular-nums'
+                      >
+                        <span className='font-medium text-foreground'>
+                          {MAIN_POOL_LABELS[pool]}
+                        </span>
+                        <span className='text-[color:var(--status-ok)]'>
+                          可用 {pc.available}
+                          {pc.restricted > 0
+                            ? `（含受限 ${pc.restricted}）`
+                            : ''}
+                        </span>
+                        <span>·</span>
+                        <span>不可用 {pc.unavailable}</span>
+                      </span>
+                    )
+                  })}
+                </div>
                 <div className='flex flex-wrap items-center gap-2'>
                   <span className='inline-flex items-center gap-1.5 rounded-full border bg-card px-3 py-1.5 text-[11.5px] text-muted-foreground'>
                     <span
@@ -175,7 +183,20 @@ export function OverviewPage() {
                     </span>
                   </span>
                   {alerts.map((a) => (
-                    <AlertChip key={a.t} t={a.t} to={a.to} tone={a.tone} />
+                    <Link
+                      key={a.t}
+                      to={a.to}
+                      search={a.to === '/logs' ? { kind: 'error' } : undefined}
+                      className='inline-flex items-center gap-1 rounded-full border px-2.5 py-1.5 text-xs font-medium transition-opacity hover:opacity-80'
+                      style={{
+                        color: `var(--status-${a.tone})`,
+                        backgroundColor: `var(--status-${a.tone}-bg)`,
+                        borderColor: `var(--status-${a.tone})`,
+                      }}
+                    >
+                      {a.t}
+                      <ChevronRight className='size-3 opacity-70' aria-hidden />
+                    </Link>
                   ))}
                 </div>
               </div>
@@ -185,22 +206,18 @@ export function OverviewPage() {
 
           <PoolQuota vms={vms} />
 
-          <div className='grid grid-cols-2 gap-3 lg:grid-cols-4'>
+          <div className='grid grid-cols-1 gap-3 min-[420px]:grid-cols-2 xl:grid-cols-4'>
             <KpiCard
               icon={ShieldCheck}
               label='可用账号'
               value={
                 <>
                   {available}
-                  <small className='ml-1 text-[13px] font-medium text-muted-foreground'>
-                    / {withToken}
-                  </small>
+                  {kpiSub(`/ ${withToken}`)}
                 </>
               }
               hint='分母：有凭证的账号'
-              ringPct={
-                withToken ? (available / Math.max(withToken, 1)) * 100 : 0
-              }
+              ringPct={withToken ? (available / withToken) * 100 : 0}
               tone='good'
             />
             <KpiCard
@@ -209,9 +226,7 @@ export function OverviewPage() {
               value={
                 <>
                   {running}
-                  <small className='ml-1 text-[13px] font-medium text-muted-foreground'>
-                    / {vms.length}
-                  </small>
+                  {kpiSub(`/ ${vms.length}`)}
                 </>
               }
               hint='分母：全部虚拟机'
@@ -225,9 +240,7 @@ export function OverviewPage() {
               value={
                 <>
                   {peak5.toFixed(0)}
-                  <small className='ml-1 text-[13px] font-medium text-muted-foreground'>
-                    %
-                  </small>
+                  {kpiSub('%')}
                 </>
               }
               ringPct={peak5}

@@ -1,0 +1,833 @@
+use super::{
+    LatestSessionStick, RESET_WATERMARK_MAX_ENTRIES, RESET_WATERMARK_TTL_MS, SchedulerEngine,
+    UnbindScope,
+};
+use crate::admission;
+use crate::affinity;
+use crate::lease::ActiveLease;
+use crate::snapshot::IndexedSnapshot;
+use compact_str::CompactString;
+use scheduler_proto::{
+    ModelFamily, NodeKey, PoolId, ScopedMachineKey, ScopedSessionKey, StickyBindingDto,
+    StickyDeleteKeyDto, StickyDeleteResponse, StickyListResponse, StickyQuery,
+    StickyResetWatermarkDto, StickyScopeKind,
+};
+use std::collections::BTreeMap;
+
+impl SchedulerEngine {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_latest_session_stick(
+        &self,
+        model_family: ModelFamily,
+        api_key_id: &CompactString,
+        session_id: &CompactString,
+        pool_id: &PoolId,
+        node_key: &NodeKey,
+        generation: u64,
+        last_seen_ms: u64,
+        expires_at_ms: u64,
+    ) {
+        if session_id.is_empty() {
+            return;
+        }
+        let idx_key = (model_family, api_key_id.clone(), session_id.clone());
+        let next = LatestSessionStick {
+            pool_id: pool_id.clone(),
+            node_key: node_key.clone(),
+            generation,
+            last_seen_ms,
+            expires_at_ms,
+        };
+        if let Some(mut cur) = self.session_latest_stick.get_mut(&idx_key) {
+            if (generation, last_seen_ms) >= (cur.generation, cur.last_seen_ms) {
+                *cur = next;
+            }
+            return;
+        }
+        self.session_latest_stick.insert(idx_key, next);
+    }
+
+    pub(super) fn record_node_recent_session(
+        &self,
+        node_key: &NodeKey,
+        key: &ScopedSessionKey,
+        machine_id: Option<&str>,
+        last_seen_ms: u64,
+        expires_at_ms: u64,
+    ) {
+        if key.session_id.is_empty() {
+            return;
+        }
+        if let Some(rt) = self.nodes.get(node_key) {
+            let mut st = rt.inner.lock();
+            st.record_recent_session(key, machine_id, last_seen_ms, expires_at_ms, &rt.fast);
+        }
+    }
+
+    pub(super) fn remove_node_held_seat(&self, node_key: &NodeKey, session_key: &ScopedSessionKey) {
+        if let Some(rt) = self.nodes.get(node_key) {
+            let mut st = rt.inner.lock();
+            if st.remove_held_seat(session_key) {
+                st.sync_fast(&rt.fast);
+            }
+        }
+    }
+
+    pub(super) fn remove_node_recent_session(&self, node_key: &NodeKey, key: &ScopedSessionKey) {
+        if key.session_id.is_empty() {
+            return;
+        }
+        if let Some(rt) = self.nodes.get(node_key) {
+            let mut st = rt.inner.lock();
+            st.remove_recent_session(key, &rt.fast);
+            if st.remove_held_seat(key) {
+                st.sync_fast(&rt.fast);
+            }
+        }
+    }
+
+    pub(super) fn remove_node_codex_recent_session(
+        &self,
+        node_key: &NodeKey,
+        key: &ScopedSessionKey,
+    ) {
+        if key.session_id.is_empty() {
+            return;
+        }
+        if let Some(rt) = self.nodes.get(node_key) {
+            rt.inner.lock().codex_recent_sessions.remove(key);
+        }
+    }
+
+    pub(super) fn is_node_hard_exclude_unavailable(
+        &self,
+        node_key: &NodeKey,
+        snap: Option<&IndexedSnapshot>,
+        now_ms: u64,
+    ) -> bool {
+        let Some(rt) = self.nodes.get(node_key) else {
+            return false;
+        };
+        let node_cfg = snap.and_then(|s| s.get_node(node_key));
+        let st = rt.inner.lock();
+        admission::is_node_state_permanently_or_auth_unavailable(&st, node_cfg, now_ms)
+    }
+
+    /// Whether the account behind `node_key` is invalid (deleted is handled by config eviction),
+    /// i.e. whether L2 device stickiness may be dropped together with L1.
+    fn node_account_invalid(&self, node_key: &NodeKey) -> bool {
+        self.nodes
+            .get(node_key)
+            .is_some_and(|rt| admission::is_node_state_account_invalid(&rt.inner.lock()))
+    }
+
+    /// Unbind sticks on a node that just became hard-unavailable: L1 always, L2 only when the
+    /// account is invalid (§12-3).
+    pub(super) fn unbind_sticks_for_unavailable_node(
+        &self,
+        pool_filter: Option<&PoolId>,
+        node_key: &NodeKey,
+    ) {
+        let scope = if self.node_account_invalid(node_key) {
+            UnbindScope::SessionAndDevice
+        } else {
+            UnbindScope::SessionOnly
+        };
+        self.unbind_sticks_matching_with_watermark(
+            pool_filter,
+            node_key,
+            scope,
+            true,
+            self.now_ms(),
+        );
+    }
+
+    pub(super) fn unbind_sticks_matching_with_watermark(
+        &self,
+        pool_filter: Option<&PoolId>,
+        node_key: &NodeKey,
+        scope: UnbindScope,
+        record_watermark: bool,
+        now: u64,
+    ) {
+        let mut bumped: BTreeMap<CompactString, StickyResetWatermarkDto> = BTreeMap::new();
+        self.route_hints.retain(|key, hint| {
+            hint.node_key != *node_key || pool_filter.is_some_and(|p| *p != key.pool_id)
+        });
+        // 1. Clear stand-in references to `node_key` without disturbing healthy home pins.
+        self.clear_unbound_links(&StickyQuery {
+            pool_id: pool_filter.cloned(),
+            node_key: Some(node_key.clone()),
+            ..Default::default()
+        });
+        let stand_in_keys: Vec<ScopedSessionKey> = self
+            .session_sticks
+            .iter()
+            .filter(|e| {
+                let (k, v) = (e.key(), e.value());
+                pool_filter.is_none_or(|p| *p == k.pool_id)
+                    && v.pinned_node != *node_key
+                    && (v.stand_in_node.as_ref() == Some(node_key)
+                        || v.model_gate_hint.as_ref() == Some(node_key))
+            })
+            .map(|e| e.key().clone())
+            .collect();
+        for k in stand_in_keys {
+            if let Some(mut entry) = self.session_sticks.get_mut(&k) {
+                if entry.model_gate_hint.as_ref() == Some(node_key) {
+                    entry.model_gate_hint = None;
+                }
+                if entry.stand_in_node.as_ref() == Some(node_key) {
+                    entry.advance_activity(now);
+                    entry.stand_in_node = None;
+                    entry.stood_in = false;
+                    self.remove_node_recent_session(node_key, &k);
+                    self.delta_ring.record_sticky_upsert(entry.to_dto(&k));
+                }
+            }
+        }
+
+        // 2. Evict all session sticks pinned to `node_key` (preserving `session_latest_stick`
+        //    so the next turn still carries `prior_node_key` / monotonic `sticky_generation`
+        //    and records why the conversation left this node in `affinity.notes`).
+        let session_keys: Vec<ScopedSessionKey> = self
+            .session_sticks
+            .iter()
+            .filter(|e| {
+                let (k, v) = (e.key(), e.value());
+                pool_filter.is_none_or(|p| *p == k.pool_id) && v.pinned_node == *node_key
+            })
+            .map(|e| e.key().clone())
+            .collect();
+        for k in session_keys {
+            if let Some((removed_k, removed_v)) =
+                self.remove_session_binding(&k, false, |v| v.pinned_node == *node_key)
+            {
+                if record_watermark && !removed_k.session_id.is_empty() {
+                    let scope_key =
+                        CompactString::from(format!("session:{}", removed_k.session_id));
+                    self.bump_reset_watermark(
+                        &scope_key,
+                        removed_v.generation.max(1),
+                        now,
+                        &mut bumped,
+                    );
+                }
+            }
+        }
+        if !bumped.is_empty() {
+            self.prune_reset_watermarks(now);
+        }
+
+        // 3. Evict all L2 machine sticks homed on `node_key` — only when the node is removed or
+        //    its account is invalid; every other unbind leaves L2 to its own `expires_at_ms`.
+        if scope == UnbindScope::SessionOnly {
+            return;
+        }
+        let machine_keys: Vec<ScopedMachineKey> = self
+            .machine_sticks
+            .iter()
+            .filter(|e| {
+                let (k, v) = (e.key(), e.value());
+                pool_filter.is_none_or(|p| *p == k.pool_id) && v.home_node == *node_key
+            })
+            .map(|e| e.key().clone())
+            .collect();
+        for k in machine_keys {
+            if self
+                .machine_sticks
+                .remove_if(&k, |_, v| v.home_node == *node_key)
+                .is_some()
+            {
+                self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
+                    scope_kind: StickyScopeKind::Machine,
+                    pool_id: k.pool_id,
+                    model_family: k.model_family,
+                    identity_id: k.machine_id,
+                });
+            }
+        }
+    }
+
+    /// Only the pin removed under the session shard can be revoked. A fault on
+    /// a different VM (or a concurrent repin) still requires switch sanitation
+    /// on the switching attempt, without fencing a surviving pin.
+    pub(super) fn release_l1_for_switch(
+        &self,
+        s_key: &ScopedSessionKey,
+        node_key: &NodeKey,
+        prior_generation: u64,
+        now: u64,
+    ) {
+        let Some((_, stick)) = self.remove_session_binding(s_key, false, |v| {
+            v.pinned_node == *node_key && v.generation <= prior_generation.max(1)
+        }) else {
+            return;
+        };
+        let scope = CompactString::from(format!("session:{}", s_key.session_id));
+        self.bump_reset_watermark(&scope, stick.generation, now, &mut BTreeMap::new());
+        self.prune_reset_watermarks(now);
+    }
+
+    pub(super) fn unbind_session_stick_preserving_prior(
+        &self,
+        session_key: &ScopedSessionKey,
+        node_key: &NodeKey,
+    ) {
+        self.remove_session_binding(session_key, false, |v| v.pinned_node == *node_key);
+    }
+
+    // The session shard is the publication lock. Keep it through all node and
+    // delta updates, so neither a late upsert nor a late delete can win.
+    pub(super) fn remove_session_binding(
+        &self,
+        key: &ScopedSessionKey,
+        reset_prior: bool,
+        matches: impl FnOnce(&affinity::SessionStick) -> bool,
+    ) -> Option<(ScopedSessionKey, affinity::SessionStick)> {
+        self.session_sticks.remove_if(key, |key, stick| {
+            if !matches(stick) {
+                return false;
+            }
+            // A different, derived session may now own this ID as its alias.
+            self.clear_link(key, |link| {
+                link.unbound.is_none() && link.path.session_id == key.session_id
+            });
+            if let Some(raw) = &stick.raw_session_id {
+                let alias = ScopedSessionKey {
+                    session_id: raw.clone(),
+                    ..key.clone()
+                };
+                self.clear_link(&alias, |link| {
+                    link.unbound.is_none() && link.path.session_id == key.session_id
+                });
+            }
+            if reset_prior {
+                let idx = (
+                    key.model_family,
+                    key.api_key_id.clone(),
+                    key.session_id.clone(),
+                );
+                self.session_latest_stick
+                    .remove_if(&idx, |_, v| v.pool_id == key.pool_id);
+                self.session_escape_cooldowns.remove(key);
+            }
+            self.remove_node_recent_session(&stick.pinned_node, key);
+            if let Some(sn) = &stick.stand_in_node {
+                self.remove_node_recent_session(sn, key);
+            }
+            self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
+                scope_kind: StickyScopeKind::Session,
+                pool_id: key.pool_id.clone(),
+                model_family: key.model_family,
+                identity_id: key.session_id.clone(),
+            });
+            true
+        })
+    }
+
+    /// L2 device stickiness survives a slot switch (§12-3).
+    pub(super) fn unbind_lease_sticks_on_fault(&self, lease: &ActiveLease, now: u64) {
+        self.release_l1_for_switch(
+            &lease.session_key,
+            &lease.node_key,
+            lease.target_generation,
+            now,
+        );
+    }
+
+    /// O(1) prior session stick lookup (zero `session_sticks` full-table scan!).
+    pub(super) fn resolve_prior_session_stick(
+        &self,
+        s_key: &ScopedSessionKey,
+        origin_pool_id: &PoolId,
+        now: u64,
+    ) -> Option<(NodeKey, u64)> {
+        if let Some(s) = affinity::get_live_session_stick(&self.session_sticks, s_key, now) {
+            return Some((s.pinned_node, s.generation));
+        }
+        if *origin_pool_id != s_key.pool_id {
+            let origin_key = ScopedSessionKey::for_api_key(
+                origin_pool_id,
+                s_key.model_family,
+                &s_key.api_key_id,
+                &s_key.session_id,
+            );
+            if let Some(s) =
+                affinity::get_live_session_stick(&self.session_sticks, &origin_key, now)
+            {
+                return Some((s.pinned_node, s.generation));
+            }
+        }
+        if s_key.session_id.is_empty() {
+            return None;
+        }
+        let idx_key = (
+            s_key.model_family,
+            s_key.api_key_id.clone(),
+            s_key.session_id.clone(),
+        );
+        if let Some(found) = self.session_latest_stick.get(&idx_key).and_then(|entry| {
+            let v = entry.value();
+            (now <= v.expires_at_ms).then(|| (v.node_key.clone(), v.generation))
+        }) {
+            return Some(found);
+        }
+        if !s_key.api_key_id.is_empty() {
+            let legacy_idx = (
+                s_key.model_family,
+                CompactString::const_new(""),
+                s_key.session_id.clone(),
+            );
+            return self
+                .session_latest_stick
+                .get(&legacy_idx)
+                .and_then(|entry| {
+                    let v = entry.value();
+                    (now <= v.expires_at_ms).then(|| (v.node_key.clone(), v.generation))
+                });
+        }
+        None
+    }
+
+    /// O(1) parent session node lookup (zero `session_sticks` full-table scan!).
+    pub(super) fn resolve_parent_node_key(
+        &self,
+        parent_session_key: Option<&ScopedSessionKey>,
+        origin_pool_id: &PoolId,
+        now: u64,
+    ) -> Option<NodeKey> {
+        let pk = parent_session_key?;
+        if let Some(s) = affinity::get_live_session_stick(&self.session_sticks, pk, now) {
+            return Some(s.pinned_node);
+        }
+        if *origin_pool_id != pk.pool_id {
+            let origin_pk = ScopedSessionKey::for_api_key(
+                origin_pool_id,
+                pk.model_family,
+                &pk.api_key_id,
+                &pk.session_id,
+            );
+            if let Some(s) = affinity::get_live_session_stick(&self.session_sticks, &origin_pk, now)
+            {
+                return Some(s.pinned_node);
+            }
+        }
+        if pk.session_id.is_empty() {
+            return None;
+        }
+        let idx_key = (
+            pk.model_family,
+            pk.api_key_id.clone(),
+            pk.session_id.clone(),
+        );
+        if let Some(found) = self.session_latest_stick.get(&idx_key).and_then(|entry| {
+            let v = entry.value();
+            (now <= v.expires_at_ms).then(|| v.node_key.clone())
+        }) {
+            return Some(found);
+        }
+        if !pk.api_key_id.is_empty() {
+            let legacy_idx = (
+                pk.model_family,
+                CompactString::const_new(""),
+                pk.session_id.clone(),
+            );
+            return self
+                .session_latest_stick
+                .get(&legacy_idx)
+                .and_then(|entry| {
+                    let v = entry.value();
+                    (now <= v.expires_at_ms).then(|| v.node_key.clone())
+                });
+        }
+        None
+    }
+
+    pub(super) fn reset_generation_for_scope(&self, scope: &str, now: u64) -> u64 {
+        self.reset_watermarks
+            .get(scope)
+            .filter(|wm| now.saturating_sub(wm.updated_at_ms) <= RESET_WATERMARK_TTL_MS)
+            .map_or(0, |wm| wm.reset_generation)
+    }
+
+    /// A broad reset fences leases even when the target had no committed pins.
+    pub(super) fn max_reset_watermark(
+        &self,
+        s_key: &ScopedSessionKey,
+        resolved_pool_id: &PoolId,
+        node_key: &NodeKey,
+        machine_id: Option<&str>,
+        now: u64,
+    ) -> u64 {
+        if self.reset_watermarks.is_empty() {
+            return 0;
+        }
+        let mut wm_max = self.reset_generation_for_scope("all", now);
+        if !s_key.session_id.is_empty() {
+            wm_max = wm_max.max(
+                self.reset_generation_for_scope(&format!("session:{}", s_key.session_id), now),
+            );
+        }
+        if let Some(mid) = machine_id.filter(|m| !m.is_empty()) {
+            wm_max = wm_max.max(self.reset_generation_for_scope(&format!("machine:{mid}"), now));
+        }
+        if !node_key.is_empty() {
+            wm_max = wm_max.max(self.reset_generation_for_scope(&format!("node:{node_key}"), now));
+        }
+        if !resolved_pool_id.is_empty() {
+            wm_max = wm_max
+                .max(self.reset_generation_for_scope(&format!("pool:{resolved_pool_id}"), now));
+        }
+        wm_max
+    }
+
+    pub(super) fn bump_reset_watermark(
+        &self,
+        scope_key: &CompactString,
+        min_removed_gen: u64,
+        now: u64,
+        bumped: &mut BTreeMap<CompactString, StickyResetWatermarkDto>,
+    ) {
+        if scope_key.is_empty() {
+            return;
+        }
+        if let Some(prev_in_call) = bumped.get_mut(scope_key) {
+            let target = prev_in_call.reset_generation.max(min_removed_gen);
+            if target > prev_in_call.reset_generation {
+                prev_in_call.reset_generation = target;
+                prev_in_call.updated_at_ms = now;
+                if let Some(mut cur) = self.reset_watermarks.get_mut(scope_key) {
+                    cur.reset_generation = cur.reset_generation.max(target);
+                    cur.updated_at_ms = cur.updated_at_ms.max(now);
+                }
+                self.delta_ring.record_reset_watermark(prev_in_call.clone());
+            }
+            return;
+        }
+        let mut current = self
+            .reset_watermarks
+            .entry(scope_key.clone())
+            .or_insert_with(|| StickyResetWatermarkDto {
+                scope_key: scope_key.clone(),
+                ..Default::default()
+            });
+        // A repeated fault for the same generation must not reset its replacement.
+        if scope_key.starts_with("session:") {
+            current.reset_generation = current.reset_generation.max(min_removed_gen);
+        } else {
+            current.reset_generation = current
+                .reset_generation
+                .saturating_add(1)
+                .max(min_removed_gen);
+        }
+        current.updated_at_ms = current.updated_at_ms.max(now);
+        let dto = current.clone();
+        drop(current);
+        self.delta_ring.record_reset_watermark(dto.clone());
+        bumped.insert(scope_key.clone(), dto);
+    }
+
+    pub(super) fn prune_reset_watermarks(&self, now: u64) {
+        if self.reset_watermarks.is_empty() {
+            return;
+        }
+        self.reset_watermarks
+            .retain(|_, v| now.saturating_sub(v.updated_at_ms) <= RESET_WATERMARK_TTL_MS);
+        let len = self.reset_watermarks.len();
+        if len > RESET_WATERMARK_MAX_ENTRIES {
+            let mut entries: Vec<(CompactString, u64)> = self
+                .reset_watermarks
+                .iter()
+                .map(|e| (e.key().clone(), e.value().updated_at_ms))
+                .collect();
+            entries.sort_by_key(|(_, ts)| *ts);
+            let remove_count = len.saturating_sub(RESET_WATERMARK_MAX_ENTRIES);
+            for (k, _) in entries.into_iter().take(remove_count) {
+                self.reset_watermarks.remove(&k);
+            }
+        }
+    }
+
+    /// `GET /internal/v1/sticky`
+    pub fn query_sticky(&self, q: &StickyQuery) -> StickyListResponse {
+        let now = self.now_ms();
+        let mut out: Vec<StickyBindingDto> = Vec::new();
+        let limit = q.limit.unwrap_or(500);
+
+        let want_session = q.scope_kind.is_none() || q.scope_kind == Some(StickyScopeKind::Session);
+        let want_machine = q.scope_kind.is_none() || q.scope_kind == Some(StickyScopeKind::Machine);
+
+        if want_session {
+            for entry in self.session_sticks.iter() {
+                if out.len() >= limit {
+                    break;
+                }
+                let (k, v) = (entry.key(), entry.value());
+                if now > v.expires_at_ms {
+                    continue;
+                }
+                if q.pool_id.as_ref().is_some_and(|p| *p != k.pool_id) {
+                    continue;
+                }
+                if q.model_family.is_some_and(|mf| mf != k.model_family) {
+                    continue;
+                }
+                if q.session_id.as_ref().is_some_and(|s| *s != k.session_id) {
+                    continue;
+                }
+                if q.machine_id
+                    .as_ref()
+                    .is_some_and(|m| v.machine_id.as_ref() != Some(m))
+                {
+                    continue;
+                }
+                if !q.matches_binding(&k.session_id, v.node_type, &v.node_id, &v.pinned_node) {
+                    continue;
+                }
+                out.push(v.to_dto(k));
+            }
+        }
+
+        if want_session && out.len() < limit {
+            for row in self.route_hints.iter() {
+                if out.len() >= limit {
+                    break;
+                }
+                if row.expires_at_ms > now
+                    && Self::matches_hint(q, &row)
+                    && !out.iter().any(|live| {
+                        live.pool_id == row.pool_id
+                            && live.model_family == row.model_family
+                            && live.identity_id == row.identity_id
+                    })
+                {
+                    out.push(row.value().clone());
+                }
+            }
+        }
+
+        if want_machine {
+            for entry in self.machine_sticks.iter() {
+                if out.len() >= limit {
+                    break;
+                }
+                let (k, v) = (entry.key(), entry.value());
+                if now > v.expires_at_ms {
+                    continue;
+                }
+                if q.pool_id.as_ref().is_some_and(|p| *p != k.pool_id) {
+                    continue;
+                }
+                if q.model_family.is_some_and(|mf| mf != k.model_family) {
+                    continue;
+                }
+                if q.machine_id.as_ref().is_some_and(|m| *m != k.machine_id) {
+                    continue;
+                }
+                if q.session_id.is_some() {
+                    continue;
+                }
+                if !q.matches_binding(&k.machine_id, v.node_type, &v.node_id, &v.home_node) {
+                    continue;
+                }
+                out.push(v.to_dto(k));
+            }
+        }
+
+        let total = out.len();
+        StickyListResponse {
+            ok: true,
+            bindings: out,
+            total,
+        }
+    }
+
+    fn matches_hint(q: &StickyQuery, row: &StickyBindingDto) -> bool {
+        q.pool_id.as_ref().is_none_or(|p| *p == row.pool_id)
+            && q.model_family.is_none_or(|mf| mf == row.model_family)
+            && q.session_id.as_ref().is_none_or(|s| *s == row.identity_id)
+            && q.machine_id
+                .as_ref()
+                .is_none_or(|m| row.machine_id.as_ref() == Some(m))
+            && q.matches_binding(&row.identity_id, row.node_type, &row.node_id, &row.node_key)
+    }
+
+    /// `DELETE /internal/v1/sticky`
+    pub fn delete_sticky(&self, q: &StickyQuery) -> StickyDeleteResponse {
+        // A supplied blank identifier must never turn into a wildcard. Nonblank
+        // identifiers are opaque, including case and any surrounding whitespace.
+        if [
+            q.pool_id.as_deref(),
+            q.identity_id.as_deref(),
+            q.node_id.as_deref(),
+            q.node_key.as_deref(),
+            q.machine_id.as_deref(),
+            q.session_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|id| id.trim().is_empty())
+        {
+            return StickyDeleteResponse {
+                ok: true,
+                deleted: 0,
+                reset_watermarks: Vec::new(),
+            };
+        }
+        let _reset = self.sticky_reset.write();
+        let now = self.now_ms();
+        let mut deleted = 0usize;
+        let record_reset = q.should_record_reset();
+        // Partial node and identity filters can only fence the exact pins removed.
+        let exact_only = q.identity_id.is_some() || q.node_type.is_some() || q.node_id.is_some();
+        let mut bumped: BTreeMap<CompactString, StickyResetWatermarkDto> = BTreeMap::new();
+        let mut max_removed_gen: u64 = 0;
+
+        let want_session = q.scope_kind.is_none() || q.scope_kind == Some(StickyScopeKind::Session);
+        let want_machine = q.scope_kind.is_none() || q.scope_kind == Some(StickyScopeKind::Machine);
+
+        if want_session {
+            self.clear_unbound_links(q);
+            self.route_hints.retain(|_, row| {
+                if !Self::matches_hint(q, row) {
+                    return true;
+                }
+                deleted += 1;
+                self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
+                    scope_kind: StickyScopeKind::Session,
+                    pool_id: row.pool_id.clone(),
+                    model_family: row.model_family,
+                    identity_id: row.identity_id.clone(),
+                });
+                false
+            });
+            let keys: Vec<ScopedSessionKey> = self
+                .session_sticks
+                .iter()
+                .filter(|e| {
+                    let (k, v) = (e.key(), e.value());
+                    q.pool_id.as_ref().is_none_or(|p| *p == k.pool_id)
+                        && q.model_family.is_none_or(|mf| mf == k.model_family)
+                        && q.session_id.as_ref().is_none_or(|s| *s == k.session_id)
+                        && q.machine_id
+                            .as_ref()
+                            .is_none_or(|m| v.machine_id.as_ref() == Some(m))
+                        && q.matches_binding(&k.session_id, v.node_type, &v.node_id, &v.pinned_node)
+                })
+                .map(|e| e.key().clone())
+                .collect();
+
+            for k in keys {
+                if let Some((removed_k, removed_v)) = self.remove_session_binding(&k, true, |v| {
+                    q.machine_id
+                        .as_ref()
+                        .is_none_or(|m| v.machine_id.as_ref() == Some(m))
+                        && q.matches_binding(&k.session_id, v.node_type, &v.node_id, &v.pinned_node)
+                }) {
+                    deleted += 1;
+                    max_removed_gen = max_removed_gen.max(removed_v.generation);
+                    if record_reset && !removed_k.session_id.is_empty() {
+                        let scope_key =
+                            CompactString::from(format!("session:{}", removed_k.session_id));
+                        self.bump_reset_watermark(
+                            &scope_key,
+                            removed_v.generation,
+                            now,
+                            &mut bumped,
+                        );
+                    }
+                }
+            }
+            if !exact_only
+                && q.pool_id.is_none()
+                && q.model_family.is_none()
+                && q.machine_id.is_none()
+            {
+                if let Some(nk) = q.node_key.as_ref() {
+                    if let Some(rt) = self.nodes.get(nk) {
+                        let mut st = rt.inner.lock();
+                        if let Some(sid) = q.session_id.as_deref() {
+                            st.remove_codex_recent_session(sid);
+                        } else {
+                            st.clear_codex_recent_sessions();
+                        }
+                    }
+                } else if let Some(sid) = q.session_id.as_deref() {
+                    for rt in self.nodes.iter() {
+                        rt.value().inner.lock().remove_codex_recent_session(sid);
+                    }
+                }
+            }
+
+            if record_reset && !exact_only {
+                if let Some(sid) = &q.session_id
+                    && q.pool_id.is_none()
+                    && q.node_key.is_none()
+                    && q.machine_id.is_none()
+                    && q.model_family.is_none()
+                {
+                    self.bump_reset_watermark(
+                        &format!("session:{sid}").into(),
+                        max_removed_gen.max(1),
+                        now,
+                        &mut bumped,
+                    );
+                } else if q.session_id.is_none() && q.model_family.is_none() {
+                    // A broad reset also fences in-flight leases on an empty target.
+                    // Intersections are covered only by the exact pins removed above.
+                    let scope = match (&q.pool_id, &q.node_key, &q.machine_id) {
+                        (None, None, None) => Some(CompactString::const_new("all")),
+                        (Some(p), None, None) => Some(format!("pool:{p}").into()),
+                        (None, Some(n), None) => Some(format!("node:{n}").into()),
+                        (None, None, Some(m)) => Some(format!("machine:{m}").into()),
+                        _ => None,
+                    };
+                    if let Some(scope) = scope {
+                        self.bump_reset_watermark(&scope, max_removed_gen, now, &mut bumped);
+                    }
+                }
+            }
+            if !bumped.is_empty() {
+                self.prune_reset_watermarks(now);
+            }
+        }
+
+        if want_machine && q.session_id.is_none() {
+            let keys: Vec<ScopedMachineKey> = self
+                .machine_sticks
+                .iter()
+                .filter(|e| {
+                    let (k, v) = (e.key(), e.value());
+                    q.pool_id.as_ref().is_none_or(|p| *p == k.pool_id)
+                        && q.model_family.is_none_or(|mf| mf == k.model_family)
+                        && q.machine_id.as_ref().is_none_or(|m| *m == k.machine_id)
+                        && q.matches_binding(&k.machine_id, v.node_type, &v.node_id, &v.home_node)
+                })
+                .map(|e| e.key().clone())
+                .collect();
+
+            for k in keys {
+                if self.machine_sticks.remove(&k).is_some() {
+                    deleted += 1;
+                    self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
+                        scope_kind: StickyScopeKind::Machine,
+                        pool_id: k.pool_id,
+                        model_family: k.model_family,
+                        identity_id: k.machine_id,
+                    });
+                }
+            }
+        }
+
+        let reset_watermarks: Vec<StickyResetWatermarkDto> = bumped.into_values().collect();
+        if deleted > 0 || !reset_watermarks.is_empty() {
+            self.persistence_wake.notify_one();
+        }
+        StickyDeleteResponse {
+            ok: true,
+            deleted,
+            reset_watermarks,
+        }
+    }
+}

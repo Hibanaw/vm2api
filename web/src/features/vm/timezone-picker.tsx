@@ -11,10 +11,11 @@ import {
 import {
   VM_TIMEZONE_CUSTOM,
   VM_TIMEZONES,
-  isPresetTimezone,
+  resolveTimezonePickerState,
 } from '@/features/vm/create-options'
 
 type TimezonePickerProps = {
+  id?: string
   value: string
   onChange: (value: string) => void
   disabled?: boolean
@@ -29,15 +30,14 @@ type TimezonePickerProps = {
  * 回显该时区的当前时刻，无效名称会直接看不到时间，比提交后 400 早一步。
  */
 export function TimezonePicker({
+  id,
   value,
   onChange,
   disabled,
   className,
 }: TimezonePickerProps) {
-  const preset = isPresetTimezone(value)
-  const [custom, setCustom] = useState(!preset && !!value)
-  const selectValue = preset ? value : custom ? VM_TIMEZONE_CUSTOM : ''
-  const showCustom = custom && !preset
+  const [custom, setCustom] = useState(false)
+  const { selectValue, showCustom } = resolveTimezonePickerState(value, custom)
   const now = showCustom ? zoneNowLabel(value) : ''
 
   return (
@@ -54,7 +54,7 @@ export function TimezonePicker({
           onChange(next)
         }}
       >
-        <SelectTrigger className={className} aria-label='时区'>
+        <SelectTrigger id={id} className={className} aria-label='时区'>
           <SelectValue placeholder='选择时区' />
         </SelectTrigger>
         <SelectContent>
@@ -75,7 +75,10 @@ export function TimezonePicker({
             aria-label='自定义时区'
             disabled={disabled}
             value={value}
-            onChange={(e) => onChange(e.target.value)}
+            onChange={(e) => {
+              if (!custom) setCustom(true)
+              onChange(e.target.value)
+            }}
           />
           <span className='w-28 shrink-0 text-xs text-muted-foreground'>
             {now || (validTimezone(value) ? '' : '无效时区')}

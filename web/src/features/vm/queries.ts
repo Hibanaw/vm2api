@@ -1,7 +1,6 @@
-import { queryOptions } from '@tanstack/react-query'
+import { keepPreviousData, queryOptions } from '@tanstack/react-query'
 import type {
   OfficialCcBootstrapPayload,
-  SetupTokenSession,
   TestModelsPayload,
   VmCreateOptions,
   VmCredentialResponse,
@@ -26,9 +25,13 @@ export function vmCreateOptionsQueryOptions() {
 export function vmsListQueryOptions(refetchInterval?: number) {
   return queryOptions({
     queryKey: ['panel', 'vms'] as const,
-    queryFn: async () => {
-      const data = await api<VmsListResponse>('/api/panel/vms')
-      return { items: data.items || [], pool_queue: data.pool_queue }
+    queryFn: async ({ signal }) => {
+      const data = await api<VmsListResponse>('/api/panel/vms', { signal })
+      return {
+        items: data.items || [],
+        pool_queue: data.pool_queue,
+        main_pools: data.main_pools,
+      }
     },
     ...(refetchInterval
       ? { refetchInterval, refetchOnWindowFocus: false }
@@ -120,6 +123,14 @@ export type CragHostStatus = {
     slot_limit?: number
   }>
   reclaim_pending_count?: number
+  /** Running local KVM slots whose guest is not confirmed on the current host grant: the
+   * guest may still hold the old grant behind a `sync-pending` fence, where the kernel
+   * refuses requests. Retried every 15 s until a delivery is confirmed. */
+  kvm_sync_pending?: Array<{
+    vm_id: string
+    state: 'unverified' | 'failed' | 'blocked'
+    code: string
+  }>
   reclaim_supported?: boolean
   upgrade_available?: boolean
   runtime?: CragRuntime
@@ -129,35 +140,43 @@ export type CragCloudOrder = {
   order_id: string
   product: string
   sku: string
-  order_kind: 'purchase' | 'renewal'
+  order_kind: 'purchase' | 'renewal' | 'access_pass'
   slot_limit: number | 'unlimited'
   months: number
   amount_minor: number
   subtotal_minor: number
   discount_minor: number
+  access_pass_amount_minor?: number
+  renewable?: boolean
+  renewal_amount_minor?: number
   payment_method: string
   gateway_trade_no?: string | null
   code_id?: string | null
   renewed_from_order_id?: string | null
   original_host_id: string
   current_host_id: string
-  status: string
+  status?: string
+  active?: boolean
   paid_at: number
-  granted_at: number
+  granted_at?: number
+  grant_expires_at?: number
   expires_at: number
   created_at: number
 }
 
 export type CragCloudVoucher = {
   code_id: string
+  label?: string | null
   sku?: string | null
   slot_limit: number | 'unlimited'
-  months: number
+  months?: number | null
+  duration_days?: number | null
   redeemed_at?: number | null
   expires_at?: number | null
   revoked_at?: number | null
   order_id?: string | null
-  status: string
+  status?: string
+  active?: boolean
 }
 
 export type CragCloudOrdersResponse = {
@@ -185,6 +204,66 @@ export function cragHostOrdersQueryOptions(limit = 50, offset = 0) {
     queryFn: ({ signal }) =>
       api<CragCloudOrdersResponse>(
         `/api/panel/crag-subscription/orders?limit=${limit}&offset=${offset}`,
+        { signal }
+      ),
+    retry: false,
+  })
+}
+
+export type GeminiHostStatus = {
+  configured: boolean
+  active: boolean
+  product: string
+  host_id: string | null
+  sync_pending: boolean
+  issuer_public_key_id?: string | null
+  payload_key_id?: string | null
+  version: number | null
+  revision: number | null
+  issued_at: number | null
+  expires_at: number | null
+  slot_limit: number | 'unlimited'
+  used_slots: number | null
+  available_slots: number | null
+  reclaim_supported: boolean
+  reclaim_pending_count?: number
+  quota_grants?: Array<{
+    code_id?: string
+    expires_at: number
+    slot_limit?: number | null
+  }>
+  credential_recovery?: 'host_id_collision' | 'failed' | 'not_activated'
+}
+
+export function geminiCragSubscriptionQueryOptions(sync = false) {
+  return queryOptions({
+    queryKey: [
+      'panel',
+      'gemini-environments',
+      'crag-subscription',
+      ...(sync ? (['sync'] as const) : ([] as const)),
+    ] as const,
+    queryFn: ({ signal }) =>
+      api<GeminiHostStatus>(
+        `/api/panel/gemini/crag-subscription${sync ? '?sync=1' : ''}`,
+        { signal }
+      ),
+    retry: false,
+  })
+}
+
+export function geminiCragOrdersQueryOptions(limit = 50, offset = 0) {
+  return queryOptions({
+    queryKey: [
+      'panel',
+      'gemini-environments',
+      'crag-orders',
+      limit,
+      offset,
+    ] as const,
+    queryFn: ({ signal }) =>
+      api<CragCloudOrdersResponse>(
+        `/api/panel/gemini/crag-subscription/orders?limit=${limit}&offset=${offset}`,
         { signal }
       ),
     retry: false,
@@ -284,43 +363,17 @@ export function testModelsQueryOptions(vmId: string) {
   })
 }
 
-export function setupTokenSessionQueryOptions(id: string, enabled = true) {
-  return queryOptions({
-    queryKey: ['panel', 'vm', id, 'setup-token-session'] as const,
-    queryFn: () =>
-      api<SetupTokenSession>(
-        `/api/panel/vms/${encodeURIComponent(id)}/oauth/setup-token-session`
-      ),
-    enabled: enabled && !!id,
-    staleTime: 10_000,
-    retry: false,
-  })
-}
-
 export function officialCcBootstrapQueryOptions(id: string, enabled = true) {
   return queryOptions({
-    queryKey: ['panel', 'official-cc-bootstrap', id] as const,
-    queryFn: () =>
+    queryKey: ['panel', 'vm', id, 'official-cc'] as const,
+    queryFn: ({ signal }) =>
       api<OfficialCcBootstrapPayload>(
-        `/api/panel/vms/${encodeURIComponent(id)}/official-cc-bootstrap`
+        `/api/panel/vms/${encodeURIComponent(id)}/official-cc-bootstrap`,
+        { signal }
       ),
     enabled,
     refetchInterval: (query) =>
       query.state.data?.status?.status === 'running' ? 2500 : false,
-  })
-}
-
-export function vmOfficialCcQueryOptions(id: string) {
-  return queryOptions({
-    queryKey: ['panel', 'vm', id, 'official-cc'] as const,
-    queryFn: async () => {
-      const response = await api<OfficialCcBootstrapPayload>(
-        `/api/panel/vms/${encodeURIComponent(id)}/official-cc-bootstrap`
-      )
-      return response.status || null
-    },
-    refetchInterval: (query) =>
-      query.state.data?.status === 'running' ? 2500 : false,
   })
 }
 
@@ -359,6 +412,7 @@ export function vmHealthQueryOptions(
           ? `/api/panel/gemini/environments/${encodeURIComponent(id)}/health?range=${range}`
           : `/api/panel/vms/${encodeURIComponent(id)}/health?range=${range}`
       ),
+    placeholderData: keepPreviousData,
     staleTime: 30_000,
   })
 }

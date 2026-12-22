@@ -1,5 +1,7 @@
+import { useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import { useAuthStore } from '@/stores/auth-store'
+import { resetPanelQuerySession } from '@/lib/query-session'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 
 interface SignOutDialogProps {
@@ -9,6 +11,7 @@ interface SignOutDialogProps {
 
 export function SignOutDialog({ open, onOpenChange }: SignOutDialogProps) {
   const navigate = useNavigate()
+  const queryClient = useQueryClient()
   const signOut = useAuthStore((s) => s.signOut)
 
   return (
@@ -22,6 +25,7 @@ export function SignOutDialog({ open, onOpenChange }: SignOutDialogProps) {
       destructive
       handleConfirm={() => {
         signOut()
+        void resetPanelQuerySession(queryClient)
         navigate({
           to: '/welcome',
           search: {},

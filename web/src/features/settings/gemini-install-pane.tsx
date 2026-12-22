@@ -1,8 +1,18 @@
-import { useEffect, useId, useRef, useState, type MouseEvent } from 'react'
+import {
+  Suspense,
+  lazy,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type MouseEvent,
+} from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { Check, Copy, RefreshCw } from 'lucide-react'
-import { isApiError } from '@/lib/api'
+import { Check, Copy, Globe, RefreshCw } from 'lucide-react'
+import { toast } from 'sonner'
+import { api, isApiError } from '@/lib/api'
+import { copyText } from '@/lib/clipboard'
 import { geminiAuthorizationLabel } from '@/lib/gemini-account-status'
 import { GEMINI_MAINTENANCE_SECTION_ID } from '@/lib/gemini-recovery'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -27,10 +37,18 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
-import { geminiInventoryOptions } from '@/features/import/gemini-environments'
-import { useGeminiBusy } from '@/features/import/gemini-operations'
-import { GeminiTestPanel } from '@/features/import/gemini-test-panel'
+import { Switch } from '@/components/ui/switch'
+import { SettingRow } from '@/components/setting-row'
 import {
+  geminiInventoryOptions,
+  useGeminiBusy,
+} from '@/features/import/gemini-operations'
+import {
+  ArtifactDownload,
+  useArtifactAccess,
+} from '@/features/wrap/artifact-download'
+import {
+  buildGeminiHostUpgradeCommand,
   classifyMaintenanceSubmitError,
   GEMINI_INSTALL_COMMAND,
   GEMINI_LOCAL_PREPARE_COMMAND,
@@ -38,6 +56,7 @@ import {
   geminiMaintenanceCodeLabel,
   geminiPayloadLabels,
   geminiPhaseLabels,
+  isGeminiHostBundleOutdated,
   type MaintenanceRelease,
   type MaintenanceRequest,
   type MaintenanceSnapshot,
@@ -45,6 +64,7 @@ import {
   maintenanceQueryOptions,
   startMaintenance,
 } from './gemini-maintenance'
+import { routingQueryOptions } from './queries'
 
 const LOCAL_COMMAND = GEMINI_LOCAL_PREPARE_COMMAND
 const REMOTE_COMMAND = GEMINI_INSTALL_COMMAND
@@ -68,6 +88,7 @@ const restartCopy =
 type Confirmation = {
   request: MaintenanceRequest
   target: string | null
+  force?: boolean
 }
 
 function Code({ value }: { value: string }) {
@@ -93,13 +114,15 @@ function BootstrapNotice({ endpointMissing }: { endpointMissing: boolean }) {
     'local' | 'remote' | 'failed' | null
   >(null)
 
+  useEffect(() => {
+    if (!clipboard) return
+    const timer = window.setTimeout(() => setClipboard(null), 2000)
+    return () => window.clearTimeout(timer)
+  }, [clipboard])
+
   async function copy(kind: 'local' | 'remote', text: string) {
-    try {
-      await navigator.clipboard.writeText(text)
-      setClipboard(kind)
-    } catch {
-      setClipboard('failed')
-    }
+    const ok = await copyText(text)
+    setClipboard(ok ? kind : 'failed')
   }
 
   return (
@@ -164,8 +187,80 @@ function BootstrapNotice({ endpointMissing }: { endpointMissing: boolean }) {
   )
 }
 
+function HostBundleDriftNotice({
+  snapshot,
+}: {
+  snapshot: MaintenanceSnapshot
+}) {
+  const [copied, setCopied] = useState<'ok' | 'failed' | null>(null)
+  const upgradeCmd = buildGeminiHostUpgradeCommand(
+    snapshot.control_plane_version,
+    snapshot.install_dir
+  )
+  const hostVerLabel = snapshot.host_bundle_version
+    ? `v${snapshot.host_bundle_version}`
+    : '旧版（未上报版本号）'
+  const controlVerLabel = snapshot.control_plane_version
+    ? `v${snapshot.control_plane_version}`
+    : '当前版本'
+
+  useEffect(() => {
+    if (!copied) return
+    const timer = window.setTimeout(() => setCopied(null), 2000)
+    return () => window.clearTimeout(timer)
+  }, [copied])
+
+  async function copyCmd() {
+    const ok = await copyText(upgradeCmd)
+    setCopied(ok ? 'ok' : 'failed')
+  }
+
+  return (
+    <div className='space-y-2'>
+      <Alert>
+        <AlertTitle>宿主机 Gemini 维护组件版本落后</AlertTitle>
+        <AlertDescription className='space-y-1'>
+          <p>
+            当前宿主机维护组件为 <code>{hostVerLabel}</code>，控制面为{' '}
+            <code>{controlVerLabel}</code>
+            。面板一键升级仅更新控制面容器；同步宿主组件前，安装、修复和更新
+            CRAGGemini 会被拒绝，避免旧组件换上与 Antigravity CLI 不配套的内核。
+          </p>
+          <p>
+            请在宿主机单独执行以下命令同步宿主组件（仅更新 Gemini
+            宿主服务与脚本，不会重启控制面或其他 Claude/Codex 槽位）：
+          </p>
+        </AlertDescription>
+      </Alert>
+      <pre className='rounded-md border bg-muted/40 p-3 text-xs [overflow-wrap:anywhere] whitespace-pre-wrap'>
+        {upgradeCmd}
+      </pre>
+      <div className='flex flex-wrap items-center gap-2'>
+        <Button
+          type='button'
+          size='sm'
+          variant='outline'
+          onClick={() => void copyCmd()}
+        >
+          {copied === 'ok' ? <Check /> : <Copy />}
+          复制宿主单升命令
+        </Button>
+        <span role='status' className='text-sm text-muted-foreground'>
+          {copied === 'ok' ? '已复制。' : null}
+          {copied === 'failed' ? '无法访问剪贴板，请手动复制命令。' : null}
+        </span>
+      </div>
+    </div>
+  )
+}
+
 function HostStatus({ snapshot }: { snapshot: MaintenanceSnapshot }) {
   const { service, payload } = snapshot
+  const bundleOutdated = isGeminiHostBundleOutdated(snapshot)
+  const showBundleRow =
+    snapshot.host_bundle_version !== undefined ||
+    snapshot.control_plane_version !== undefined ||
+    bundleOutdated
   return (
     <>
       <dl className='grid grid-cols-1 gap-x-4 gap-y-3 text-sm sm:grid-cols-2'>
@@ -203,7 +298,28 @@ function HostStatus({ snapshot }: { snapshot: MaintenanceSnapshot }) {
             {payload.cli_version ?? '未报告'}
           </dd>
         </div>
+        {showBundleRow ? (
+          <div className='sm:col-span-2'>
+            <dt className='text-muted-foreground'>当前宿主维护组件版本</dt>
+            <dd className='mt-0.5 flex flex-wrap items-center gap-2 font-mono break-all'>
+              <span>
+                {snapshot.host_bundle_version
+                  ? `v${snapshot.host_bundle_version}`
+                  : '旧版（未上报）'}
+              </span>
+              {snapshot.control_plane_version ? (
+                <span className='text-xs text-muted-foreground'>
+                  （控制面 v{snapshot.control_plane_version}）
+                </span>
+              ) : null}
+              {bundleOutdated ? (
+                <Badge variant='outline'>需同步宿主组件</Badge>
+              ) : null}
+            </dd>
+          </div>
+        ) : null}
       </dl>
+      {bundleOutdated ? <HostBundleDriftNotice snapshot={snapshot} /> : null}
       {payload.activation_required ? (
         <Alert>
           <AlertTitle>当前版本需要兑换</AlertTitle>
@@ -310,8 +426,48 @@ function MaintenanceActivity({ snapshot }: { snapshot: MaintenanceSnapshot }) {
   )
 }
 
+const GeminiTestPanel = lazy(() =>
+  import('@/features/import/gemini-test-panel').then((m) => ({
+    default: m.GeminiTestPanel,
+  }))
+)
+
 function releaseLabel(release: MaintenanceRelease) {
   return `CRAGGemini ${release.version} / CLI ${release.cli_version} · ${release.compatible ? '兼容' : '不兼容'}${release.installed ? ' · 已安装' : ''}`
+}
+
+export function GeminiTestPanelFallback() {
+  return (
+    <Card role='status' aria-busy='true' aria-label='正在加载推理测试面板'>
+      <CardHeader className='pb-2'>
+        <Skeleton className='h-5 w-44 animate-none' />
+      </CardHeader>
+      <CardContent className='space-y-3 pt-0'>
+        <Skeleton className='h-4 w-full max-w-lg animate-none' />
+        <div className='grid gap-3 sm:grid-cols-[minmax(0,1fr)_13rem]'>
+          <div className='space-y-1.5'>
+            <Skeleton className='h-4 w-10 animate-none' />
+            <Skeleton className='h-9 w-full animate-none' />
+          </div>
+          <div className='space-y-1.5'>
+            <Skeleton className='h-4 w-16 animate-none' />
+            <Skeleton className='h-9 w-full animate-none' />
+          </div>
+        </div>
+        <div className='flex flex-wrap items-center gap-2'>
+          <Skeleton className='h-8 w-28 animate-none' />
+          <Skeleton className='h-4 w-52 animate-none' />
+        </div>
+        <div className='space-y-1.5'>
+          <Skeleton className='h-4 w-14 animate-none' />
+          <Skeleton className='h-24 w-full animate-none' />
+        </div>
+        <div className='flex justify-end gap-2'>
+          <Skeleton className='h-9 w-28 animate-none' />
+        </div>
+      </CardContent>
+    </Card>
+  )
 }
 
 function InferenceValidation({
@@ -337,11 +493,11 @@ function InferenceValidation({
       <div className='flex flex-wrap items-start justify-between gap-3'>
         <div className='min-w-0 space-y-1'>
           <h3 id={`${id}-title`} className='text-base font-medium'>
-            验证真实推理
+            Google 链路连通性测试
           </h3>
           <p className='max-w-prose text-sm text-muted-foreground'>
-            宿主修复或更新成功不代表 Google
-            账号已获授权、具备资格或能成功推理。选择现有环境后，可自行拉取模型并发送一条真实测试对话；测试可能消耗账号额度或积分，不会自动发送。
+            宿主机修复或更新完成仅表示本地环境就绪，不代表 Google
+            账号已授权或可正常调用。选择下方已有环境后，可手动拉取模型并发送真实测试对话验证（会消耗少量账号配额，不会自动触发）。
           </p>
         </div>
         <Button asChild size='sm' variant='outline'>
@@ -425,10 +581,12 @@ function InferenceValidation({
           </p>
           <fieldset disabled={disabled} className='min-w-0'>
             <legend className='sr-only'>推理测试</legend>
-            <GeminiTestPanel
-              key={JSON.stringify([environment.id, environment.proxy_id])}
-              environment={environment}
-            />
+            <Suspense fallback={<GeminiTestPanelFallback />}>
+              <GeminiTestPanel
+                key={JSON.stringify([environment.id, environment.proxy_id])}
+                environment={environment}
+              />
+            </Suspense>
           </fieldset>
         </>
       ) : null}
@@ -436,13 +594,153 @@ function InferenceValidation({
   )
 }
 
-export function GeminiInstallPane() {
+export function resolveGeminiDefaultGoogleSearch(
+  routing: Record<string, unknown> | undefined
+): boolean {
+  const gem = routing?.gemini
+  if (!gem || typeof gem !== 'object' || Array.isArray(gem)) return true
+  return (gem as Record<string, unknown>).default_google_search !== false
+}
+
+function GeminiDefaultSearchCard({
+  onSaved,
+}: {
+  onSaved?: (enabled: boolean) => void
+}) {
+  const qc = useQueryClient()
+  const routingQuery = useQuery(routingQueryOptions())
+  const hasSnapshot = routingQuery.data !== undefined
+  const enabled = hasSnapshot
+    ? resolveGeminiDefaultGoogleSearch(routingQuery.data)
+    : null
+  const toggleMutation = useMutation({
+    mutationFn: (default_google_search: boolean) =>
+      api<Record<string, unknown>>('/api/panel/routing', {
+        method: 'PUT',
+        body: JSON.stringify({ gemini: { default_google_search } }),
+      }),
+    onSuccess: async (data, requested) => {
+      const nextEnabled =
+        data && typeof data === 'object'
+          ? resolveGeminiDefaultGoogleSearch(data)
+          : requested
+      qc.setQueryData<Record<string, unknown>>(
+        routingQueryOptions().queryKey,
+        (prev) => {
+          if (data && typeof data === 'object' && 'gemini' in data) {
+            return { ...prev, ...data }
+          }
+          const prevGemini =
+            prev?.gemini &&
+            typeof prev.gemini === 'object' &&
+            !Array.isArray(prev.gemini)
+              ? (prev.gemini as Record<string, unknown>)
+              : {}
+          return {
+            ...prev,
+            gemini: { ...prevGemini, default_google_search: nextEnabled },
+          }
+        }
+      )
+      onSaved?.(nextEnabled)
+      toast.success(
+        nextEnabled
+          ? '已开启 CRAGGemini 默认 Google 搜索'
+          : '已关闭 CRAGGemini 默认 Google 搜索'
+      )
+      await qc.invalidateQueries({ queryKey: routingQueryOptions().queryKey })
+    },
+    onError: (err: Error) =>
+      toast.error(err.message || '更新 Gemini 默认搜索配置失败'),
+  })
+
+  const badgeVariant =
+    enabled === null ? 'outline' : enabled ? 'default' : 'secondary'
+  const badgeLabel =
+    enabled === null
+      ? routingQuery.isError
+        ? '状态未知'
+        : '读取中'
+      : enabled
+        ? '已开启'
+        : '已关闭'
+
+  return (
+    <Card className='min-w-0'>
+      <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-2 space-y-0'>
+        <CardTitle
+          role='heading'
+          aria-level={3}
+          className='flex items-center gap-2 text-base'
+        >
+          <Globe className='size-4 text-muted-foreground' aria-hidden='true' />
+          默认联网搜索（Google Search）
+        </CardTitle>
+        <Badge variant={badgeVariant}>{badgeLabel}</Badge>
+      </CardHeader>
+      <CardContent className='min-w-0 space-y-2 px-4 sm:px-6'>
+        <SettingRow
+          label='CRAGGemini 默认携带 Google 搜索'
+          desc='开启后，经由 CRAGGemini 通道的任意协议请求（含已携带客户端工具的请求）均默认追加 googleSearch（自动去重），激活原生 search_web 联网搜索；仅跳过 compact 压缩回合与 tool_choice: none / 指定单个强制工具的请求。变更即时保存并热生效。'
+        >
+          <Switch
+            id='gemini-default-google-search'
+            checked={enabled === true}
+            disabled={!hasSnapshot || toggleMutation.isPending}
+            onCheckedChange={(checked) => {
+              if (!hasSnapshot) return
+              toggleMutation.mutate(checked)
+            }}
+            aria-label='CRAGGemini 默认携带 Google 搜索'
+          />
+        </SettingRow>
+        {!hasSnapshot && routingQuery.isPending && !routingQuery.isError ? (
+          <p role='status' className='text-xs text-muted-foreground'>
+            正在读取当前路由配置，读取完成前暂不可修改。
+          </p>
+        ) : null}
+        {routingQuery.isError ? (
+          <Alert variant='destructive'>
+            <AlertTitle>
+              {hasSnapshot ? '刷新当前路由配置失败' : '无法读取当前路由配置'}
+            </AlertTitle>
+            <AlertDescription className='flex flex-wrap items-center justify-between gap-2'>
+              <span>
+                {hasSnapshot
+                  ? '当前显示上次已读取的状态，可继续操作或重试刷新。'
+                  : '当前状态未知，已禁止修改以免覆盖服务端配置，请重试读取。'}
+              </span>
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                disabled={routingQuery.isFetching}
+                onClick={() => void routingQuery.refetch()}
+              >
+                {routingQuery.isFetching ? '重试中…' : '重试'}
+              </Button>
+            </AlertDescription>
+          </Alert>
+        ) : null}
+      </CardContent>
+    </Card>
+  )
+}
+
+export function GeminiInstallPane({
+  onDefaultGoogleSearchSaved,
+}: {
+  onDefaultGoogleSearchSaved?: (enabled: boolean) => void
+} = {}) {
   const id = useId()
   const client = useQueryClient()
   const returnFocus = useRef<HTMLButtonElement>(null)
   const heading = useRef<HTMLHeadingElement>(null)
   const status = useQuery(maintenanceQueryOptions)
   const geminiBusy = useGeminiBusy()
+  const access = useArtifactAccess()
+  const downloadAllowed =
+    access.data?.products?.craggemini?.download_available === true
   const [releaseId, setReleaseId] = useState('')
   const [confirm, setConfirm] = useState<Confirmation | null>(null)
   const snapshot = status.data?.available ? status.data : undefined
@@ -492,6 +790,13 @@ export function GeminiInstallPane() {
 
   function start(request: MaintenanceRequest) {
     if (blocked || client.isMutating({ mutationKey })) return
+    if (
+      ['install', 'repair', 'update_cli', 'update_native'].includes(
+        request.action
+      ) &&
+      !downloadAllowed
+    )
+      return
     setConfirm(null)
     submit.mutate(request)
   }
@@ -502,7 +807,14 @@ export function GeminiInstallPane() {
   ) {
     return (event: MouseEvent<HTMLButtonElement>) => {
       returnFocus.current = event.currentTarget
-      setConfirm({ request, target })
+      if (
+        ['install', 'repair', 'update_cli', 'update_native'].includes(
+          request.action
+        ) &&
+        !downloadAllowed
+      )
+        return
+      setConfirm({ request, target, force: false })
     }
   }
 
@@ -551,12 +863,24 @@ export function GeminiInstallPane() {
           <RefreshCw aria-hidden='true' /> 刷新状态
         </Button>
       </div>
+      <ArtifactDownload
+        product='craggemini'
+        variant='card'
+        showVersionPicker
+        tag={release?.id}
+      />
+
+      <GeminiDefaultSearchCard onSaved={onDefaultGoogleSearchSaved} />
 
       {status.isPending ? (
-        <div role='status' className='space-y-2 rounded-md border p-4'>
+        <div
+          role='status'
+          aria-busy='true'
+          className='space-y-2 rounded-md border p-4'
+        >
           <span className='sr-only'>正在读取 Gemini 维护状态…</span>
-          <Skeleton className='h-4 w-1/3 motion-reduce:animate-none' />
-          <Skeleton className='h-4 w-2/3 motion-reduce:animate-none' />
+          <Skeleton className='h-4 w-1/3 animate-none' />
+          <Skeleton className='h-4 w-2/3 animate-none' />
         </div>
       ) : null}
       {status.isError ? (
@@ -633,7 +957,7 @@ export function GeminiInstallPane() {
                 type='button'
                 size='sm'
                 variant='outline'
-                disabled={blocked}
+                disabled={blocked || !downloadAllowed}
                 onClick={confirmAction({ action: 'install' })}
               >
                 {maintenanceActionLabels.install}
@@ -642,7 +966,7 @@ export function GeminiInstallPane() {
                 type='button'
                 size='sm'
                 variant='outline'
-                disabled={blocked}
+                disabled={blocked || !downloadAllowed}
                 onClick={confirmAction({ action: 'repair' })}
               >
                 {maintenanceActionLabels.repair}
@@ -713,7 +1037,7 @@ export function GeminiInstallPane() {
                   type='button'
                   size='sm'
                   variant='outline'
-                  disabled={blocked || !canUpdateCli}
+                  disabled={blocked || !canUpdateCli || !downloadAllowed}
                   onClick={
                     release &&
                     confirmAction(
@@ -729,7 +1053,10 @@ export function GeminiInstallPane() {
                   size='sm'
                   variant='outline'
                   disabled={
-                    blocked || !release?.compatible || !hasInstalledPayload
+                    blocked ||
+                    !release?.compatible ||
+                    !hasInstalledPayload ||
+                    !downloadAllowed
                   }
                   onClick={
                     release &&
@@ -799,12 +1126,48 @@ export function GeminiInstallPane() {
               </div>
             </AlertDialogDescription>
           </AlertDialogHeader>
+          {confirm && confirm.request.action !== 'diagnose' ? (
+            <div className='rounded-lg border bg-muted/40 p-3'>
+              <div className='flex items-start justify-between gap-3'>
+                <div className='space-y-1'>
+                  <Label
+                    htmlFor={`${id}-force-update`}
+                    className='text-sm font-medium text-foreground'
+                  >
+                    强制更新（5–10s 排空后中断在途请求并无损恢复）
+                  </Label>
+                  <p className='text-xs text-muted-foreground'>
+                    先在后台零中断完成下载、验签与暂存；切换前排空 5–10
+                    秒，超时强制中断剩余在途请求并重启服务。未输出首字节的请求将在维护窗内自动等待重试，重启探活失败将自动原子回滚。
+                  </p>
+                </div>
+                <Switch
+                  id={`${id}-force-update`}
+                  checked={confirm.force === true}
+                  onCheckedChange={(checked) =>
+                    setConfirm((prev) =>
+                      prev ? { ...prev, force: checked } : prev
+                    )
+                  }
+                  aria-label='强制更新（5–10s 排空后中断在途请求并无损恢复）'
+                />
+              </div>
+            </div>
+          ) : null}
           <AlertDialogFooter>
             <AlertDialogCancel>取消</AlertDialogCancel>
             <Button
               type='button'
               disabled={confirmDisabled}
-              onClick={() => confirm && start(confirm.request)}
+              onClick={() => {
+                if (!confirm) return
+                const req: MaintenanceRequest =
+                  confirm.force === true &&
+                  confirm.request.action !== 'diagnose'
+                    ? { ...confirm.request, force: true }
+                    : confirm.request
+                start(req)
+              }}
             >
               {confirm
                 ? maintenanceActionLabels[confirm.request.action]

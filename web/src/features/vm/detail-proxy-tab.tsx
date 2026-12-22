@@ -23,6 +23,7 @@ import {
   PopoverTrigger,
 } from '@/components/ui/popover'
 import { TabsContent } from '@/components/ui/tabs'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StatusMark } from '@/components/status-mark'
 import { HealthDonut } from '@/features/overview/health-gauge'
 import {
@@ -52,7 +53,7 @@ type VmProxyTabProps = {
   canManage: boolean
   busy: (key: string) => boolean
   onBindIdChange: (id: string) => void
-  onUnbind: () => void
+  onUnbind: () => Promise<boolean | void> | void
   onAllocate: () => void
   onBind: () => void
   onProbe: () => void
@@ -85,6 +86,8 @@ export function VmProxyTab(props: VmProxyTabProps) {
   const selected = free.find((p) => p.id === selectedId)
   const [pickerOpen, setPickerOpen] = useState(false)
   const [nodeQuery, setNodeQuery] = useState('')
+  const [confirmUnbind, setConfirmUnbind] = useState(false)
+  const unbinding = busy('proxy:unbind')
   const q = nodeQuery.trim().toLowerCase()
   // 下拉里显示的是带节点名的标签（本地代理），裸地址匹配不到它，两边都比。
   const matched = q
@@ -227,12 +230,22 @@ export function VmProxyTab(props: VmProxyTabProps) {
               </Button>
               <Button
                 size='sm'
-                variant='outline'
-                loading={busy('proxy:unbind')}
+                variant='destructive-outline'
+                loading={unbinding}
                 disabled={busy('proxy:bind')}
-                onClick={onUnbind}
+                onClick={() => setConfirmUnbind(true)}
               >
-                解绑
+                <svg
+                  viewBox='0 0 24 24'
+                  fill='none'
+                  stroke='currentColor'
+                  strokeWidth={2}
+                  className='size-3.5'
+                  aria-hidden
+                >
+                  <path d='m18.8 12.3 1.7-1.7a5 5 0 0 0-7-7L11.8 5.2M5.2 11.8l-1.7 1.7a5 5 0 0 0 7 7l1.7-1.7M8 2v3M2 8h3m11 11v3m3-3h3' />
+                </svg>
+                解绑代理
               </Button>
             </>
           ) : null}
@@ -252,7 +265,7 @@ export function VmProxyTab(props: VmProxyTabProps) {
         </div>
       ) : null}
       {!canManage ? null : free.length ? (
-        <div className='flex gap-2'>
+        <div className='flex flex-wrap items-center gap-2'>
           <Popover
             open={pickerOpen}
             onOpenChange={(open) => {
@@ -266,7 +279,7 @@ export function VmProxyTab(props: VmProxyTabProps) {
                 role='combobox'
                 aria-expanded={pickerOpen}
                 aria-label='选择出口'
-                className='h-9 w-64 justify-between px-3 font-normal'
+                className='h-9 w-full min-w-0 flex-1 justify-between px-3 font-normal sm:w-64 sm:flex-none'
               >
                 <span className='truncate'>
                   {selected ? proxyLabel(selected, labelOpts) : '选择出口'}
@@ -277,7 +290,10 @@ export function VmProxyTab(props: VmProxyTabProps) {
                 />
               </Button>
             </PopoverTrigger>
-            <PopoverContent align='start' className='w-80 p-0'>
+            <PopoverContent
+              align='start'
+              className='w-[min(20rem,calc(100vw-2rem))] p-0'
+            >
               {/* 自己过滤：与代理页同一套子串匹配，cmdk 默认的模糊打分会把不相干的地址也排进来。 */}
               <Command shouldFilter={false}>
                 <CommandInput
@@ -327,6 +343,20 @@ export function VmProxyTab(props: VmProxyTabProps) {
       ) : (
         <p className='text-sm text-muted-foreground'>池里没有可绑的空闲出口</p>
       )}
+      <ConfirmDialog
+        open={confirmUnbind}
+        onOpenChange={setConfirmUnbind}
+        title='解绑代理'
+        desc={`解绑 ${vm.id} 代理${boundId ? ` ${boundId}` : ''}，出站停用。`}
+        confirmText='解绑代理'
+        destructive
+        isLoading={unbinding}
+        handleConfirm={() => {
+          void Promise.resolve(onUnbind()).then(
+            (ok) => ok !== false && setConfirmUnbind(false)
+          )
+        }}
+      />
     </TabsContent>
   )
 }

@@ -1,7 +1,13 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { ClaudeQuotaObservations, VmUsageWindows } from './usage-windows'
+import { GeminiQuotaActions } from './gemini-quota-actions'
+import {
+  ClaudeQuotaObservations,
+  VmCostLedger,
+  VmUsageWindows,
+} from './usage-windows'
 
 function render(five: number | null, seven: number | null) {
   const vm: Vm = {
@@ -20,6 +26,32 @@ function render(five: number | null, seven: number | null) {
   }
   return renderToStaticMarkup(<VmUsageWindows vm={vm} now={0} />)
 }
+
+it('shows a stale Codex window as pending until a new sample arrives', () => {
+  const reset = '2026-12-12T10:00:00Z'
+  const vm: Vm = {
+    id: 'vm-fixture',
+    platform: 'openai',
+    family: 'codex',
+    has_token: true,
+    codex_usage: {
+      windows: [
+        { id: '5h', used_percent: 95, reset_at: reset },
+        { id: '7d', used_percent: 37 },
+      ],
+    },
+  }
+  const draw = (now: number) =>
+    renderToStaticMarkup(<VmUsageWindows vm={vm} now={now} />)
+  expect(draw(Date.parse(reset) - 1)).toContain('95%')
+  const expired = draw(Date.parse(reset))
+  expect(expired).toContain('待刷新')
+  expect(expired).not.toContain('95%')
+  expect(expired).toContain('37%')
+  vm.codex_usage = { windows: [{ id: '5h', used_percent: 0 }] }
+  expect(draw(Date.parse(reset))).toContain('0%')
+  expect(draw(Date.parse(reset))).not.toContain('待刷新')
+})
 
 describe('Claude official quota observations', () => {
   const snapshot = {
@@ -161,5 +193,80 @@ describe('Codex quota readings after a quota error', () => {
     expect(html).toContain('2%')
     expect(html).toContain('32%')
     expect(html).not.toContain('>—<')
+  })
+
+  it('omits the empty 5H row for weekly-only Codex accounts', () => {
+    const html = render(null, 28)
+    expect(html).toContain('7D')
+    expect(html).toContain('28%')
+    expect(html).not.toContain('5H')
+    const weekly = {
+      id: 'weekly',
+      platform: 'openai',
+      utilization_7d: 0.28,
+    } as Vm
+    expect(renderToStaticMarkup(<VmCostLedger vm={weekly} />)).not.toContain(
+      '5H'
+    )
+    expect(
+      renderToStaticMarkup(
+        <VmCostLedger vm={{ ...weekly, window_5h_cost: 2 }} />
+      )
+    ).toContain('5H')
+    expect(html).not.toContain('未探测')
+    expect(html).not.toContain('>—<')
+  })
+})
+
+describe('GeminiQuotaActions', () => {
+  it('renders agy /usage probe button enabled for authorized OAuth and disabled for api_key', () => {
+    const client = new QueryClient()
+    const renderActions = (
+      auth_method: 'oauth' | 'api_key',
+      auth_state: 'authorized' | 'pending' = 'authorized'
+    ) =>
+      renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <GeminiQuotaActions
+            vm={
+              {
+                id: 'gem-1',
+                platform: 'google',
+                has_token: true,
+                gemini: {
+                  id: 'gem-1',
+                  name: 'Gem 1',
+                  proxy_id: 'px-1',
+                  proxy_ready: true,
+                  auth_method,
+                  auth_state,
+                  runtime_ready: true,
+                  billing_ready: false,
+                  kernel_version: '0.6.1',
+                  models: [],
+                  created_at: '2026-12-02T00:00:00Z',
+                  updated_at: '2026-12-02T00:00:00Z',
+                  account: null,
+                },
+              } as Vm
+            }
+          />
+        </QueryClientProvider>
+      )
+    try {
+      const oauthHtml = renderActions('oauth', 'authorized')
+      expect(oauthHtml).toContain('探测额度')
+      expect(oauthHtml).toContain('刷新数据')
+      expect(oauthHtml).toContain('拉取模型')
+      expect(oauthHtml).toContain('通过 agy /usage 探测当前账号最新可用额度')
+
+      const apiKeyHtml = renderActions('api_key', 'authorized')
+      expect(apiKeyHtml).toContain('探测额度')
+      expect(apiKeyHtml).toContain(
+        '仅已授权且代理就绪的 OAuth 账号支持 agy /usage 探测'
+      )
+    } finally {
+      client.clear()
+    }
   })
 })

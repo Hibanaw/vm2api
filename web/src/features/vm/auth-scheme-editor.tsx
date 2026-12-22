@@ -10,6 +10,7 @@ import {
   defaultAuthScheme,
   normalizeAuthScheme,
 } from '@/lib/cred-type'
+import { isRemoteVm, REMOTE_UNSUPPORTED_TEXT } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -33,7 +34,6 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { dashboardQueryOptions } from '@/features/overview/queries'
-import { isRemoteVm, REMOTE_UNSUPPORTED_TEXT } from '@/features/vm/placement'
 import { vmQueryOptions } from '@/features/vm/queries'
 import { useVmPerms } from '@/features/vm/vm-perms'
 
@@ -51,6 +51,7 @@ export function AuthSchemeEditor({ vm }: { vm: Vm }) {
   const canEdit = useVmPerms().admin
 
   const save = useMutation({
+    meta: { vmWrite: true },
     mutationFn: () =>
       api<Record<string, unknown>>(
         `/api/panel/vms/${encodeURIComponent(vm.id)}`,

@@ -1,5 +1,5 @@
-import type { Dashboard } from '@/types/panel-overview'
 import type {
+  CredentialLifecycleSummary,
   Vm,
   VmClosedWindow,
   VmDetailPayload,
@@ -22,6 +22,8 @@ import {
   accountUsable,
   poolStatus,
   proxyNamedLabel,
+  isRestrictedSchedule,
+  restrictionBadgeText,
   restrictionCopy,
   restrictionUntilOf,
   scheduleStateLabel,
@@ -33,7 +35,6 @@ import {
   kernelProcessUp,
   wrapHealthLabel,
 } from '@/lib/wrap-health'
-import { SlotIdentity } from '@/components/platform-chip'
 import { StatusMark } from '@/components/status-mark'
 import { ActiveUsageAction } from '@/features/vm/active-usage-action'
 import { ClaudeResetActions } from '@/features/vm/claude-reset-actions'
@@ -45,8 +46,10 @@ import {
   Meter,
   quotaWindowHint,
   ResetAt,
+  VmLifetimeMetric,
 } from '@/features/vm/detail-section-primitives'
 import type { VmTodayCounts } from '@/features/vm/detail-today'
+import { HealthScopePills } from '@/features/vm/health-status-badges'
 import { KernelFeatTags } from '@/features/vm/kernel-feat-tags'
 import { OpenaiPlanBadge } from '@/features/vm/openai-plan-badge'
 import { OpenaiQuotaPanel } from '@/features/vm/openai-quota-panel'
@@ -54,18 +57,18 @@ import { proxyHealthOf } from '@/features/vm/proxy-health'
 import { RuntimeChip } from '@/features/vm/runtime-chip'
 import { ClaudeQuotaObservations } from '@/features/vm/usage-windows'
 import { VmMemoryBlock } from '@/features/vm/vm-memory-block'
+import { useVmPerms } from '@/features/vm/vm-perms'
+import { codexWindowMode, vmWindows } from '@/features/vm/vm-rack-model'
 import { VmSchedulingBlock } from '@/features/vm/vm-scheduling'
 import { telemetryEnabled } from './telemetry-policy'
 import { telemetryStatusLabel } from './telemetry-status'
 
 type Props = {
   vm: Vm
+  lifecycle?: CredentialLifecycleSummary | null
   kernel?: VmKernelSnapshot | null
   acc: Record<string, unknown>
   proxy: VmProxySnap
-  dash: { data: Dashboard | undefined }
-  u5: number
-  u7: number
   now: number
   cost: VmCostSummary
   split: WeeklySplitSummary | null
@@ -113,7 +116,7 @@ function slotVerdict(
 ): Verdict {
   const acc = accountStatus(vm)
   const proxyH = proxyHealthOf(vm, proxy)
-  const hop = kernel?.rust_health || kernel?.go_health
+  const hop = kernel?.rust_health
   const notes: string[] = []
   const proxyFailClosed =
     !!vm.has_token && proxyH.score === 0 && proxyH.tone.cls === 'bad'
@@ -169,7 +172,7 @@ function slotVerdict(
 
 function workerLabel(value: unknown) {
   const raw = String(value || '').trim()
-  if (raw === 'go' || raw === 'rust') return 'Rust'
+  if (raw === 'rust') return 'Rust'
   return raw || '—'
 }
 
@@ -177,7 +180,6 @@ function topologyLabel(
   topology: VmKernelSnapshot['process_topology'] | undefined
 ) {
   if (topology?.rust_pid1) return 'kernel PID1'
-  if (topology?.go_worker_pid1) return '旧拓扑'
   return '未知'
 }
 
@@ -187,14 +189,13 @@ function money(value: unknown): number {
 }
 
 export function VmStatusBoard(props: Props) {
+  const perms = useVmPerms()
   const {
     vm,
+    lifecycle,
     kernel,
     acc,
     proxy,
-    dash,
-    u5,
-    u7,
     now,
     cost,
     split,
@@ -205,11 +206,15 @@ export function VmStatusBoard(props: Props) {
   } = props
   const verdict = slotVerdict(vm, kernel, proxy)
   const proxyH = proxyHealthOf(vm, proxy)
-  const fable = fableCardInfo(vm, fableCap(dash.data))
-  const reset5 = acc.reset_5h ?? vm.reset_5h
-  const reset7 = acc.reset_7d ?? vm.reset_7d
-  const cost5 = money(acc.window_5h_cost ?? vm.window_5h_cost ?? cost.w)
-  const cost7 = money(acc.window_7d_cost ?? vm.window_7d_cost)
+  const fable = fableCardInfo(vm, fableCap(undefined))
+  const windows = vmWindows(vm, now)
+  const weeklyOnly = codexWindowMode(vm) === 'weekly_only'
+  const five = windows.find((w) => w.key === '5h')
+  const seven = windows.find((w) => w.key === '7d')
+  const u5 = five?.pct ?? null
+  const u7 = seven?.pct ?? null
+  const cost5 = money(vm.window_5h_cost ?? acc.window_5h_cost ?? cost.w)
+  const cost7 = money(vm.window_7d_cost ?? acc.window_7d_cost)
   const fableCost = money(acc.window_fable_cost ?? vm.window_fable_cost)
   const live5 = formatWindowSpend(cost5, vm.estimate_5h)
   const proj5 = billing?.window_5h_projection
@@ -239,7 +244,7 @@ export function VmStatusBoard(props: Props) {
   return (
     <section className='rounded-lg border bg-card'>
       <div className='grid xl:grid-cols-[minmax(0,1.05fr)_minmax(0,1.15fr)_minmax(0,0.95fr)]'>
-        <div className='min-w-0 p-4 xl:pr-5'>
+        <div className='min-w-0 p-3 sm:p-4 xl:pr-5'>
           <div className='flex items-start justify-between gap-3'>
             <div className='min-w-0'>
               <h2 className='text-lg leading-none font-semibold'>现状</h2>
@@ -264,20 +269,35 @@ export function VmStatusBoard(props: Props) {
               }}
               variant='pill'
             />
+            <HealthScopePills
+              vm={vm}
+              now={now}
+              canRecover={Boolean(perms.power || perms.admin)}
+              canUnban={Boolean(perms.admin)}
+            />
           </div>
           <div className='mt-4 divide-y'>
             <Field label='邮箱' compact>
-              <SlotIdentity
-                vm={vm}
-                email={
-                  vm.email || (typeof acc.email === 'string' ? acc.email : null)
+              {/* 详情面管理员审阅用：完整邮箱直出，不做脱敏 */}
+              <span
+                className='text-xs break-all'
+                title={
+                  String(vm.email || '').trim() ||
+                  (typeof acc.email === 'string' ? acc.email : '') ||
+                  undefined
                 }
-                compact
-              />
+              >
+                {String(vm.email || '').trim() ||
+                  (typeof acc.email === 'string' ? acc.email : '') ||
+                  '未绑定邮箱'}
+              </span>
             </Field>
             {isCodexVm(vm) ? (
               <Field label='平台' compact>
-                OpenAI / Codex
+                <div className='flex flex-wrap items-center gap-1.5'>
+                  <span>OpenAI / Codex</span>
+                  <RuntimeChip vm={vm} />
+                </div>
               </Field>
             ) : (
               <>
@@ -298,7 +318,14 @@ export function VmStatusBoard(props: Props) {
               </>
             )}
             <Field label='调度状态' compact>
-              {scheduleStateLabel(vm)}
+              <span className='inline-flex flex-wrap items-center gap-1.5'>
+                <span>{scheduleStateLabel(vm)}</span>
+                {isRestrictedSchedule(vm) ? (
+                  <span className='rounded bg-[color:var(--status-caution-bg)] px-1.5 py-0.5 text-[11px] font-medium text-[color:var(--status-caution)]'>
+                    受限 · {restrictionBadgeText(vm) || '受限'}
+                  </span>
+                ) : null}
+              </span>
             </Field>
             <Field label='限制至' compact>
               {restrictionUntilOf(vm) ? (
@@ -314,20 +341,20 @@ export function VmStatusBoard(props: Props) {
           </div>
         </div>
 
-        <div className='min-w-0 border-t p-4 xl:border-t-0 xl:border-l xl:px-5'>
+        <div className='min-w-0 border-t p-3 sm:p-4 xl:border-t-0 xl:border-l xl:px-5'>
           <h3 className='text-sm font-medium'>额度</h3>
           <div className='mt-3 grid gap-3'>
             {isCodexVm(vm) ? (
               <>
                 <OpenaiQuotaPanel
                   vm={vm}
-                  u5={u5}
-                  u7={u7}
                   now={now}
                   cost5={cost5}
                   cost7={cost7}
                 />
-                <PrevWindowMeter w={billing?.prev_window_5h} />
+                {five || billing?.prev_window_5h ? (
+                  <PrevWindowMeter w={billing?.prev_window_5h} />
+                ) : null}
               </>
             ) : (
               <>
@@ -338,7 +365,9 @@ export function VmStatusBoard(props: Props) {
                     vm.quota_policy ? vm.quota_policy.limit_5h * 100 : undefined
                   }
                   hint={[
-                    quotaWindowHint(u5, reset5, now),
+                    u5 == null
+                      ? (five?.note ?? '未探测')
+                      : quotaWindowHint(u5, five?.reset, now),
                     spend5.costText,
                     spend5.remainText,
                   ]
@@ -353,7 +382,9 @@ export function VmStatusBoard(props: Props) {
                     vm.quota_policy ? vm.quota_policy.limit_7d * 100 : undefined
                   }
                   hint={[
-                    quotaWindowHint(u7, reset7, now),
+                    u7 == null
+                      ? (seven?.note ?? '未探测')
+                      : quotaWindowHint(u7, seven?.reset, now),
                     spend7.costText,
                     spend7.remainText,
                   ]
@@ -379,14 +410,14 @@ export function VmStatusBoard(props: Props) {
                   </div>
                 )}
                 {split ? (
-                  <div className='grid grid-cols-2 gap-3'>
+                  <div className='grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2'>
                     <Meter
-                      label='普通半仓'
+                      label='常规周额度'
                       value={Math.min(100, split.regularFill)}
                       hint={`周限 ${(split.regularUsed * 100).toFixed(1)}%`}
                     />
                     <Meter
-                      label='Fable 半仓'
+                      label='Fable 周额度'
                       value={Math.min(100, split.fableFill)}
                       hint={`周限 ${(split.fableUsed * 100).toFixed(1)}%`}
                     />
@@ -411,10 +442,10 @@ export function VmStatusBoard(props: Props) {
           </div>
         </div>
 
-        <div className='min-w-0 border-t p-4 xl:border-t-0 xl:border-l xl:pl-5'>
+        <div className='min-w-0 border-t p-3 sm:p-4 xl:border-t-0 xl:border-l xl:pl-5'>
           <h3 className='text-sm font-medium'>运行</h3>
-          <div className='mt-3 grid grid-cols-2 gap-3'>
-            <div>
+          <div className='mt-3 grid min-w-0 grid-cols-2 gap-3'>
+            <div className='min-w-0'>
               <div className='text-xs text-muted-foreground'>
                 今日 · 北京时间
               </div>
@@ -428,15 +459,27 @@ export function VmStatusBoard(props: Props) {
                 {fmtNum(today.requests)} req
               </div>
             </div>
-            <div>
-              <div className='text-xs text-muted-foreground'>5h 窗口</div>
+            <div className='min-w-0'>
+              <div className='text-xs text-muted-foreground'>
+                {weeklyOnly ? '7d' : '5h'} 窗口
+              </div>
               <div className='mt-0.5 text-lg font-semibold tabular-nums'>
-                {fmtUsd(cost.w, 2)}
+                {fmtUsd(weeklyOnly ? cost7 : cost.w, 2)}
               </div>
               <div className='text-[11px] text-muted-foreground'>
-                {fmtNum(cost.tok)} tok
+                {fmtNum(
+                  weeklyOnly
+                    ? (vm.window_7d_tokens ?? acc.window_7d_tokens)
+                    : cost.tok
+                )}{' '}
+                tok
               </div>
             </div>
+            <VmLifetimeMetric
+              vm={vm}
+              lifecycle={lifecycle}
+              className='col-span-2'
+            />
           </div>
           <div className='mt-3 divide-y'>
             <Field label='代理' compact>
@@ -450,11 +493,82 @@ export function VmStatusBoard(props: Props) {
             </div>
             {isCodexVm(vm) ? null : (
               <>
+                {vm.daily_sessions &&
+                vm.daily_sessions.source !== 'unsupported' ? (
+                  <Field label='今日新会话' compact>
+                    <div className='space-y-0.5 tabular-nums'>
+                      <div
+                        className={
+                          vm.daily_sessions.blocked
+                            ? 'font-medium text-[color:var(--status-caution)]'
+                            : undefined
+                        }
+                      >
+                        {vm.daily_sessions.used} /{' '}
+                        {vm.daily_sessions.limit > 0
+                          ? vm.daily_sessions.limit
+                          : '不限'}
+                        {vm.daily_sessions.pending > 0
+                          ? `（在途 ${vm.daily_sessions.pending}）`
+                          : ''}
+                      </div>
+                      <div className='text-[11px] text-muted-foreground'>
+                        {vm.daily_sessions.timezone}
+                        {vm.daily_sessions.active ||
+                        vm.daily_sessions.blocked ? (
+                          <>
+                            {' · '}
+                            <ResetAt
+                              value={
+                                vm.daily_sessions.reset_at_ms ||
+                                vm.daily_sessions.reset_at
+                              }
+                              now={now}
+                            />
+                            {' 重置'}
+                          </>
+                        ) : !vm.daily_sessions.enabled ? (
+                          ' · 已关闭'
+                        ) : null}
+                      </div>
+                    </div>
+                  </Field>
+                ) : null}
+                {vm.daily_sessions?.hourly_active ? (
+                  <Field label='近 1 小时新会话' compact>
+                    <div className='space-y-0.5 tabular-nums'>
+                      <div
+                        className={
+                          vm.daily_sessions.hourly_blocked
+                            ? 'font-medium text-[color:var(--status-caution)]'
+                            : undefined
+                        }
+                      >
+                        {vm.daily_sessions.hourly_used ?? 0} /{' '}
+                        {vm.daily_sessions.hourly_limit}
+                      </div>
+                      <div className='text-[11px] text-muted-foreground'>
+                        {vm.daily_sessions.hourly_blocked &&
+                        vm.daily_sessions.hourly_release_at_ms ? (
+                          <>
+                            <ResetAt
+                              value={vm.daily_sessions.hourly_release_at_ms}
+                              now={now}
+                            />
+                            {' 释放 1 个'}
+                          </>
+                        ) : (
+                          '滚动 60 分钟'
+                        )}
+                      </div>
+                    </div>
+                  </Field>
+                ) : null}
                 <Field label='5h 重置' compact>
-                  <ResetAt value={reset5} now={now} />
+                  <ResetAt value={five?.reset} now={now} />
                 </Field>
                 <Field label='7d 重置' compact>
-                  <ResetAt value={reset7} now={now} />
+                  <ResetAt value={seven?.reset} now={now} />
                 </Field>
               </>
             )}
@@ -476,7 +590,6 @@ export function VmStatusBoard(props: Props) {
                 </Field>
                 <Field label='拓扑' compact>
                   {topologyLabel(topology)}
-                  {topology?.go_telemetry ? ' · Go telemetry' : ''}
                 </Field>
                 <Field label='遥测' compact>
                   {telemetryStatusLabel(
