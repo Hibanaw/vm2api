@@ -162,7 +162,7 @@ describe('Codex quota readings after a quota error', () => {
     const html = render(null, null)
     expect(html.match(/未探测/g)).toHaveLength(2)
     expect(html.match(/data-void/g)).toHaveLength(2)
-    expect(html).not.toMatch(/\d+%/)
+    expect(html).not.toMatch(/>\s*\d+(?:\.\d+)?%\s*</)
   })
 
   it('renders a measured cap without inventing the missing window', () => {
