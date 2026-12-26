@@ -24,7 +24,7 @@ const SUPER: MeResponse = {
 let storage: Map<string, string>
 
 beforeEach(() => {
-  storage = new Map([[LS_TOKEN, 'panel-token']])
+  storage = new Map()
   vi.stubGlobal('location', { hostname: 'console.example' })
   vi.stubGlobal('document', { cookie: '' })
   vi.stubGlobal('localStorage', {
@@ -32,6 +32,7 @@ beforeEach(() => {
     setItem: (key: string, value: string) => storage.set(key, value),
     removeItem: (key: string) => storage.delete(key),
   })
+  setSession('panel-token')
 })
 
 afterEach(() => {
@@ -67,6 +68,23 @@ function meResponse(status: number, body: unknown) {
 }
 
 describe('panel route guard', () => {
+  it('clears a rejected client key before redirecting to login', async () => {
+    setSession('client-key', 'old-user')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        meResponse(403, {
+          error: { message: 'Panel requires admin login or master API key' },
+        })
+      )
+    )
+    expect(await redirectOf(guard(client(), '/vm'))).toMatchObject({
+      to: '/login',
+    })
+    expect(storage.has(LS_TOKEN)).toBe(false)
+    expect(storage.has(LS_USER)).toBe(false)
+  })
+
   it('lets a role into its pages and their sub-routes', async () => {
     const queryClient = client(TENANT)
     await expect(guard(queryClient, '/vm')).resolves.toEqual(TENANT)

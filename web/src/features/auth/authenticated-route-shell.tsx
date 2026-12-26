@@ -1,6 +1,7 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useRouter } from '@tanstack/react-router'
 import { ApiError } from '@/lib/api'
+import { clearSession } from '@/lib/session'
 import { Button } from '@/components/ui/button'
 import { meQueryOptions } from '@/features/auth/queries'
 import { routeErrorKind } from '@/features/errors/error-kind'
@@ -61,7 +62,10 @@ export function AuthenticatedError({
             type='button'
             variant='outline'
             size='sm'
-            onClick={() => void navigate({ to: '/login' })}
+            onClick={() => {
+              clearSession()
+              void navigate({ to: '/login', replace: true })
+            }}
           >
             返回登录
           </Button>

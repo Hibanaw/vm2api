@@ -4,7 +4,7 @@ import { canOpenPath } from '@/config/nav'
 import type { MeResponse } from '@/types/panel-auth'
 import { toast } from 'sonner'
 import { ApiError } from '@/lib/api'
-import { hasSession } from '@/lib/session'
+import { expirePanelSession, hasSession, sessionToken } from '@/lib/session'
 import { homePathFor } from '@/components/layout/data/sidebar-data'
 import { meQueryOptions } from './queries'
 
@@ -21,9 +21,19 @@ async function resolveCurrentMe(
   location: Pick<ParsedLocation, 'pathname' | 'href'>
 ): Promise<MeResponse> {
   for (let attempt = 0; ; attempt += 1) {
+    const token = sessionToken()
     try {
       return await queryClient.ensureQueryData(meQueryOptions())
     } catch (error) {
+      if (
+        error instanceof ApiError &&
+        error.status === 403 &&
+        error.message === 'Panel requires admin login or master API key' &&
+        token === sessionToken()
+      ) {
+        expirePanelSession()
+        throw redirectToLogin(location)
+      }
       // panelFetch already cleared the expired session on 401.
       if (error instanceof ApiError && error.status === 401) {
         throw redirectToLogin(location)
