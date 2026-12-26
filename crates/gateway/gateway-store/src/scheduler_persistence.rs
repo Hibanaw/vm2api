@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
+use vm2_schedcfg::api::{DEFAULT_MAX_CONCURRENCY, MAX_MAX_CONCURRENCY};
 
 pub const PERMANENT_PENALTY_THRESHOLD_MS: u64 = 8_000_000_000_000_000;
 pub const RESET_WATERMARKS_SETTING_KEY: &str = "scheduler_sticky_reset_watermarks";
@@ -567,8 +568,8 @@ impl SchedulerPersistenceStore {
                         &[],
                     )
                     .await
-                    .map(|r| r.get::<_, bool>(0))
-                    .unwrap_or(false);
+                    .map_err(|e| StoreError::Database(e.to_string()))?
+                    .get::<_, bool>(0);
                 if !has_table {
                     return Ok(Vec::new());
                 }
@@ -577,7 +578,7 @@ impl SchedulerPersistenceStore {
                         "SELECT node_type, node_id, axis, scope_kind, scope_id, channel, code,
                                 source, observed_at_ms, until_ms, confirm_deadline_ms, history_json, codex_grant
                          FROM scheduler_credential_health_states
-                         WHERE NOT (axis = 'capacity' AND until_ms <= $1)
+                         WHERE source = 'model_test' OR NOT (axis = 'capacity' AND until_ms <= $1)
                          ORDER BY node_type ASC, node_id ASC, axis ASC, scope_kind ASC, scope_id ASC",
                         &[&now_i64],
                     )
@@ -1466,6 +1467,38 @@ impl SchedulerPersistenceStore {
         }
     }
 
+    /// Read live `settings.proxy_pool_config.ipv6_enabled` (fail-closed: `false` when unset,
+    /// malformed, or table missing).
+    pub async fn load_proxy_pool_ipv6_enabled(&self) -> Result<bool, StoreError> {
+        match &self.db {
+            StoreDatabase::Postgres(pool) => {
+                let client = pool
+                    .get()
+                    .await
+                    .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+                let row = match client
+                    .query_opt(
+                        "SELECT value FROM settings WHERE key = 'proxy_pool_config'",
+                        &[],
+                    )
+                    .await
+                {
+                    Ok(row) => row,
+                    Err(e) if is_pg_missing_table(&e) => return Ok(false),
+                    Err(e) => return Err(StoreError::Database(pg_err_msg(&e))),
+                };
+                let Some(r) = row else {
+                    return Ok(false);
+                };
+                let raw: Option<String> = r.try_get(0).ok().flatten();
+                Ok(raw
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .and_then(|v| v.get("ipv6_enabled").and_then(Value::as_bool))
+                    == Some(true))
+            }
+        }
+    }
+
     /// Resolve an explicit `proxies.id`, distinguishing active URLs, explicit `local` direct
     /// egress (`px-local*`), and unavailable/dead/disabled/deleted rows.
     pub async fn resolve_proxy_by_id(&self, proxy_id: &str) -> Result<ProxyIdLookup, StoreError> {
@@ -1532,14 +1565,6 @@ impl SchedulerPersistenceStore {
                     None => Ok(ProxyIdLookup::Unavailable),
                 }
             }
-        }
-    }
-
-    /// Resolve an enabled, non-dead proxy's URL by its `proxies.id`.
-    pub async fn load_proxy_url_by_id(&self, proxy_id: &str) -> Result<Option<String>, StoreError> {
-        match self.resolve_proxy_by_id(proxy_id).await? {
-            ProxyIdLookup::Url(url) => Ok(Some(url)),
-            ProxyIdLookup::LocalDirect | ProxyIdLookup::Unavailable => Ok(None),
         }
     }
 
@@ -1832,6 +1857,11 @@ impl SchedulerPersistenceStore {
                 models_set.into_iter().map(CompactString::from).collect();
             supported_models.sort();
 
+            let max_concurrency = ep
+                .max_concurrency
+                .unwrap_or(DEFAULT_MAX_CONCURRENCY)
+                .clamp(1, MAX_MAX_CONCURRENCY);
+
             nodes.push(BackendNodeConfig {
                 node_key: node_key.clone(),
                 node_type: NodeType::ApiEndpoint,
@@ -1846,8 +1876,8 @@ impl SchedulerPersistenceStore {
                 sub_weight: 10,
                 supported_models,
                 capacity: NodeCapacityConfig {
-                    max_concurrency: 20,
-                    max_sessions: 20,
+                    max_concurrency,
+                    max_sessions: max_concurrency,
                     ..Default::default()
                 },
                 enabled: ep.enabled,
@@ -1880,6 +1910,17 @@ impl SchedulerPersistenceStore {
 
         let routing_snap = fleet.routing();
         let routing_strategies = resolve_routing_strategies(&routing_snap.raw);
+        // Use the same virtual pool policy during PG startup and control-plane refresh.
+        let virtual_pools = vm2_schedcfg::pools::VirtualCfg::from_routing(&routing_snap.raw)
+            .virtual_pools(vec![], vec![], vec![], vec![])
+            .into_iter()
+            .map(|value| {
+                serde_json::from_value(value).map_err(|e| {
+                    StoreError::Database(format!("invalid virtual pool settings: {e}"))
+                })
+            })
+            .collect::<Result<Vec<PoolConfig>, _>>()?;
+        let mixed_policy = PoolConfig::default();
 
         let mut pools: Vec<PoolConfig> = Vec::with_capacity(pool_rows.len() + 5);
         let mut pools_by_id: HashSet<String> = HashSet::with_capacity(pool_rows.len() + 5);
@@ -1939,6 +1980,11 @@ impl SchedulerPersistenceStore {
                 routing_strategies.idle_first_window_seconds,
             );
             let pool_id = PoolId::from(id.as_str());
+            // No column of its own: a pool of one vendor follows the vendor, a mixed one the defaults.
+            let vendor = virtual_pools
+                .iter()
+                .find(|p| p.main_pool.is_some() && p.main_pool == main_pool)
+                .unwrap_or(&mixed_policy);
             if enabled && pool_role == PoolRole::Downgrade {
                 trusted_downgrade_pool_ids.push(pool_id.clone());
             }
@@ -1978,10 +2024,10 @@ impl SchedulerPersistenceStore {
                     scheduler_proto::default_slot_switch_enqueue_buffer_ms(),
                 sticky_max_waiting: scheduler_proto::default_sticky_max_waiting(),
                 sticky_wait_timeout_ms: scheduler_proto::default_sticky_wait_timeout_ms(),
-                sticky_escape_enabled: scheduler_proto::default_sticky_escape_enabled(),
-                sticky_escape_ttft_ms: scheduler_proto::default_sticky_escape_ttft_ms(),
-                sticky_escape_error_rate: scheduler_proto::default_sticky_escape_error_rate(),
-                sticky_escape_cooldown_ms: scheduler_proto::default_sticky_escape_cooldown_ms(),
+                sticky_escape_enabled: vendor.sticky_escape_enabled,
+                sticky_escape_ttft_ms: vendor.sticky_escape_ttft_ms,
+                sticky_escape_error_rate: vendor.sticky_escape_error_rate,
+                sticky_escape_cooldown_ms: vendor.sticky_escape_cooldown_ms,
                 machine_sticky_enabled,
                 machine_ttl_seconds: raw_m_ttl.clamp(60, 2_592_000) as u64,
                 session_sticky_enabled,
@@ -2020,12 +2066,7 @@ impl SchedulerPersistenceStore {
             .cloned()
             .collect();
 
-        // Use the same virtual pool policy during PG startup and control-plane refresh.
-        let virtual_pools = vm2_schedcfg::pools::VirtualCfg::from_routing(&routing_snap.raw)
-            .virtual_pools(vec![], vec![], vec![], vec![]);
-        for value in virtual_pools {
-            let settings: PoolConfig = serde_json::from_value(value)
-                .map_err(|e| StoreError::Database(format!("invalid virtual pool settings: {e}")))?;
+        for settings in virtual_pools {
             let members = match settings.provider_scope {
                 ProviderScope::Anthropic => claude_members.clone(),
                 ProviderScope::Openai => codex_members.clone(),
@@ -2033,26 +2074,10 @@ impl SchedulerPersistenceStore {
                 ProviderScope::Api => api_members.clone(),
                 ProviderScope::Mixed => all_members.clone(),
             };
-            // PG warm-up has its own queue policy. Only share the seat settings.
+            // Capacity waits follow Settings even before the first control-plane sync.
             let vp = PoolConfig {
-                id: settings.id,
-                slug: settings.slug,
-                name: settings.name,
-                enabled: true,
-                exclusive_members: false,
-                provider_scope: settings.provider_scope,
-                main_pool: MainPoolKind::from_provider_scope(settings.provider_scope),
-                sort_order: 10_000,
-                intra_tier_strategy: settings.intra_tier_strategy,
-                session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
-                reject_foreign_session: None,
-                unbound_idle_first_window_seconds: settings.unbound_idle_first_window_seconds,
-                system_prompt_mode: settings.system_prompt_mode,
-                machine_sticky_enabled: settings.provider_scope != ProviderScope::Google,
-                session_sticky_enabled: settings.session_sticky_enabled,
-                session_ttl_seconds: settings.session_ttl_seconds,
                 members,
-                ..Default::default()
+                ..settings
             };
             if !pools_by_id.contains(vp.id.as_str()) {
                 pools_by_id.insert(vp.id.to_string());
@@ -2070,6 +2095,7 @@ impl SchedulerPersistenceStore {
             pools,
             nodes,
             gemini_turn_bindings: Default::default(),
+            gemini_inventory_unavailable: false,
             codex_grant_versions: Default::default(),
             codex_quota: Default::default(),
             anthropic_quota: None,
@@ -2191,6 +2217,7 @@ async fn query_scheduler_pool_rows(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ResolvedRoutingStrategies {
+    mixed: IntraTierStrategy,
     global: IntraTierStrategy,
     codex: IntraTierStrategy,
     gemini: IntraTierStrategy,
@@ -2209,18 +2236,30 @@ fn parse_main_pool_strategy(raw: Option<&Value>) -> Option<IntraTierStrategy> {
 }
 
 fn resolve_routing_strategies(routing: &Value) -> ResolvedRoutingStrategies {
-    let global = parse_main_pool_strategy(routing.pointer("/pool/strategy"))
-        .unwrap_or(IntraTierStrategy::Balanced);
-    let codex = parse_main_pool_strategy(routing.pointer("/codex/pool/strategy")).unwrap_or(global);
-    let gemini =
-        parse_main_pool_strategy(routing.pointer("/gemini/pool/strategy")).unwrap_or(global);
     let idle_first_window_seconds = routing
         .pointer("/pool/unbound_idle_first_window_seconds")
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite())
         .map(|v| v.round().clamp(0.0, 86_400.0) as u64)
         .unwrap_or(300);
+    if routing.get("vendors").is_some() {
+        let defaults = vm2_schedcfg::pools::VirtualCfg::from_routing(routing);
+        let strategy = |scope| parse_intra_tier_strategy(defaults.strategy_for_scope(scope));
+        return ResolvedRoutingStrategies {
+            global: strategy("anthropic"),
+            codex: strategy("openai"),
+            gemini: strategy("google"),
+            mixed: strategy("mixed"),
+            idle_first_window_seconds,
+        };
+    }
+    let global = parse_main_pool_strategy(routing.pointer("/pool/strategy"))
+        .unwrap_or(IntraTierStrategy::Balanced);
+    let codex = parse_main_pool_strategy(routing.pointer("/codex/pool/strategy")).unwrap_or(global);
+    let gemini =
+        parse_main_pool_strategy(routing.pointer("/gemini/pool/strategy")).unwrap_or(global);
     ResolvedRoutingStrategies {
+        mixed: global,
         global,
         codex,
         gemini,
@@ -2238,9 +2277,8 @@ fn resolve_db_pool_intra_tier_strategy(
         return match scope {
             ProviderScope::Openai => strategies.codex,
             ProviderScope::Google => strategies.gemini,
-            ProviderScope::Anthropic | ProviderScope::Api | ProviderScope::Mixed => {
-                strategies.global
-            }
+            ProviderScope::Anthropic => strategies.global,
+            ProviderScope::Api | ProviderScope::Mixed => strategies.mixed,
         };
     }
     parse_intra_tier_strategy(raw)
@@ -2358,10 +2396,11 @@ pub fn resolve_global_prompt_policy_from_routing(routing: &Value) -> GlobalPromp
 /// PG18 snapshot hydration respects explicit `routing.credential_health` overrides (`off` | `shadow` |
 /// `enforce`) while defaulting omitted or unrecognized values to `Enforce`.
 pub fn resolve_credential_health_policy_from_routing(routing: &Value) -> CredentialHealthPolicy {
-    let raw = routing.get("credential_health").and_then(Value::as_object);
-    let parse_mode = |key: &str| -> CredentialHealthMode {
+    let parse_mode = |vendor: &str, legacy_key: &str| -> CredentialHealthMode {
+        let raw = routing
+            .pointer(&format!("/vendors/{vendor}/scheduler/credential_health"))
+            .or_else(|| routing.pointer(&format!("/credential_health/{legacy_key}")));
         match raw
-            .and_then(|m| m.get(key))
             .and_then(Value::as_str)
             .map(str::trim)
             .map(str::to_ascii_lowercase)
@@ -2373,9 +2412,9 @@ pub fn resolve_credential_health_policy_from_routing(routing: &Value) -> Credent
         }
     };
     CredentialHealthPolicy {
-        claude: parse_mode("claude"),
-        codex: parse_mode("codex"),
-        gemini: parse_mode("gemini"),
+        claude: parse_mode("anthropic", "claude"),
+        codex: parse_mode("openai", "codex"),
+        gemini: parse_mode("google", "gemini"),
     }
 }
 
@@ -2589,7 +2628,11 @@ fn merge_reset_watermarks(
     merged
 }
 
-fn is_local_direct_proxy(proxy_id: &str, protocol: Option<&str>, host: Option<&str>) -> bool {
+pub(crate) fn is_local_direct_proxy(
+    proxy_id: &str,
+    protocol: Option<&str>,
+    host: Option<&str>,
+) -> bool {
     let pid = proxy_id.trim();
     if pid.eq_ignore_ascii_case("px-local")
         || pid
@@ -2608,7 +2651,7 @@ fn is_local_direct_proxy(proxy_id: &str, protocol: Option<&str>, host: Option<&s
         .is_some_and(|h| h.eq_ignore_ascii_case("local"))
 }
 
-fn assemble_proxy_url(
+pub(crate) fn assemble_proxy_url(
     protocol: Option<String>,
     host: Option<String>,
     port: Option<i32>,

@@ -1,5 +1,5 @@
 /**
- * Mirrors `UPSTREAM_400_CATEGORIES` in `src/lib/core/refusal-guard.mjs`.
+ * Mirrors `UPSTREAM_400_CATEGORIES` in `vm2-risk/src/upstream.rs`.
  */
 export const UPSTREAM_400_CATEGORY_LABELS: Record<string, string> = {
   // Cleaned / Excluded (do NOT block caller session or device)
@@ -14,6 +14,7 @@ export const UPSTREAM_400_CATEGORY_LABELS: Record<string, string> = {
   state_reference_invalid: '会话/响应引用 ID 已失效',
   encrypted_content_invalid: '加密推理内容校验失败',
   advisor_result_invalid: 'Advisor 工具结果不可回放',
+  required_beta_missing: '缺少必需的 Beta 请求头',
   capability_unsupported: '模型不支持该输入或能力',
   unknown: '其他上游 400 请求错误',
 
@@ -30,7 +31,7 @@ export const UPSTREAM_400_CATEGORY_LABELS: Record<string, string> = {
 }
 
 /**
- * Mirrors `GEMINI_UPSTREAM_UNSUPPORTED_EXTRA_CATEGORIES` in `src/lib/core/refusal-guard.mjs`.
+ * Mirrors `GEMINI_UPSTREAM_UNSUPPORTED_EXTRA_CATEGORIES` in `vm2-risk/src/upstream.rs`.
  */
 export const GEMINI_UPSTREAM_UNSUPPORTED_CATEGORY_LABELS: Record<
   string,

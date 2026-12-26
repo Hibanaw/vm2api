@@ -1,21 +1,23 @@
 //! Request preparation, scheduler identity, model/pool routing, prompt/cache policy, sanitizer prefix caching, and channel resolution.
 
+mod agent_summary;
+
 use super::{
     AnthropicSanitizerConfig, ApiEndpointRecord, ApiKeyAuthRecord, Arc, AttemptDraft, BTreeMap,
     BuildSegmentRecordInput, Bytes, CanonicalStreamError, ClientOrigin, ClientSystemPolicy,
-    CodexKernelOptions, CodexPreSanitizer, CompactString, ConfiguredAnthropicPreSanitizer,
-    DirectiveOrigin, DirectivePos, DirectiveRole, FlatBlock, FlatItem, FlatToolDef, FlatUsage,
-    FleetSnapshotStore, GatewayStreamResponse, GeminiWafConfig, GeminiWafPreSanitizer,
-    GoogleAiPlanConfig, GoogleAiPlanDefaultTransport, GoogleAiPlanTransportMode, HeaderMap,
-    HealthProbeProtocol, InboundEndpointKind, ModelFamily, Mutex, NO_ELIGIBLE_NODE_SENTINEL,
-    NativeRedactor, NodeKey, NodeType, OfficialCcOriginTier, PersonaHideConfig,
-    PlatformPreSanitizer, PoolId, PreparePrefixRequest, PreparedSanitizerPrefix, PromptMaskMode,
-    PromptPolicySource, ProtoCacheTtl, RedactorConfig, ReminderWrapper, RenderedClientResponse,
-    ResolvedPromptPolicy, SanitizerChannel, SanitizerPrefixCommit, SchedulerEngine,
-    SessionIdentityInput, SlotContext, SystemDirective, SystemPromptMode, TargetChannel, Value,
-    WireProtocol, compute_policy_digest, compute_segment_digest, is_google_ai_plan_model,
-    is_official_auxiliary_request, is_session_side_call, materialize_cached_segment,
-    normalize_frozen_gemini_preset, parse_gemini_endpoint_path, proto_is_count_tokens_enabled,
+    CodexKernelOptions, CodexPreSanitizer, CompactString, DirectiveOrigin, DirectivePos,
+    DirectiveRole, FlatBlock, FlatItem, FlatToolDef, FlatUsage, FleetSnapshotStore,
+    GatewayStreamResponse, GeminiWafConfig, GeminiWafPreSanitizer, GoogleAiPlanConfig,
+    GoogleAiPlanDefaultTransport, GoogleAiPlanTransportMode, HeaderMap, HealthProbeProtocol,
+    InboundEndpointKind, ModelFamily, Mutex, NO_ELIGIBLE_NODE_SENTINEL, NativeRedactor, NodeKey,
+    NodeType, OfficialCcOriginTier, PersonaHideConfig, PlatformPreSanitizer, PoolId,
+    PreparePrefixRequest, PreparedSanitizerPrefix, PromptMaskMode, PromptPolicySource,
+    ProtoCacheTtl, RedactorConfig, ReminderWrapper, RenderedClientResponse, ResolvedPromptPolicy,
+    SanitizerChannel, SanitizerPrefixCommit, SchedulerEngine, SessionIdentityInput, SlotContext,
+    SystemDirective, SystemPromptMode, TargetChannel, Value, WireProtocol, compute_policy_digest,
+    compute_segment_digest, is_google_ai_plan_model, is_official_auxiliary_request,
+    is_session_side_call, materialize_cached_segment, normalize_frozen_gemini_preset,
+    parse_gemini_endpoint_path, proto_is_count_tokens_enabled,
     resolve_scheduler_session_identity_with_model, resolve_upstream_pool,
 };
 
@@ -29,6 +31,13 @@ pub(super) struct UnifiedSchedulerIdentityResolution {
     pub(super) is_ephemeral_probe: bool,
     pub(super) has_stable_session: bool,
     pub(super) is_auxiliary_or_side_call: bool,
+}
+
+/// Background prompt a verified Claude Code sends by itself; its refusal must not be written back.
+pub(super) fn is_verified_client_background(body: &Value, verified: bool) -> bool {
+    verified
+        && (agent_summary::is_action_summary(body)
+            || gateway_risk::vm2_engine::client_background_template_of_json(body).is_some())
 }
 
 pub(super) fn resolve_unified_scheduler_identity(
@@ -96,6 +105,18 @@ pub(super) fn resolve_unified_scheduler_identity(
     // `SessionGate` FIFO serialization (matching Node `handle-protocol.mjs` / `sticky-router.mjs`)
     // so concurrent title/compaction/WebFetch/summary calls never time out behind a long main turn.
     let is_explicit_cache = resolved.session_id_source.as_deref() == Some("explicit_cache");
+    if ctx.endpoint_kind == InboundEndpointKind::AnthropicMessages
+        && !is_explicit_cache
+        && agent_summary::is_progress_label(
+            &ctx.headers,
+            inbound_body_json,
+            facts.client_origin.is_verified_official_cc(),
+        )
+    {
+        // A fresh ephemeral ID keeps the label out of the parent's FIFO and
+        // off its seat. Keep the verified parent ID to follow its account.
+        resolved.session_id_source = Some(CompactString::const_new("summary_fork"));
+    }
     let has_auxiliary_class_header = facts.client_origin.is_verified_official_cc()
         && ctx
             .headers
@@ -201,63 +222,6 @@ pub(super) fn draft_has_video(draft: &AttemptDraft) -> bool {
     })
 }
 
-/// Enabled target platform mask passed from `gateway-bin` (`KIN_RUST_DATAPLANE_PLATFORMS`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct EnabledTargetPlatforms {
-    pub anthropic: bool,
-    pub codex: bool,
-    pub gemini: bool,
-    pub api: bool,
-}
-
-impl EnabledTargetPlatforms {
-    pub const fn all() -> Self {
-        Self {
-            anthropic: true,
-            codex: true,
-            gemini: true,
-            api: true,
-        }
-    }
-
-    pub fn allows_family_or_api(&self, family: ModelFamily, has_api_candidate: bool) -> bool {
-        let oauth_ok = match family {
-            ModelFamily::Claude => self.anthropic,
-            ModelFamily::Openai => self.codex,
-            ModelFamily::Gemini => self.gemini,
-            ModelFamily::Other => self.anthropic || self.codex || self.gemini || self.api,
-        };
-        oauth_ok || (has_api_candidate && self.api)
-    }
-
-    pub fn allows_node_type(&self, nt: NodeType) -> bool {
-        match nt {
-            NodeType::ClaudeVm => self.anthropic,
-            NodeType::CodexVm => self.codex,
-            NodeType::GeminiEnv => self.gemini,
-            NodeType::ApiEndpoint => self.api,
-        }
-    }
-
-    /// Evaluates whether the concrete target channel is enabled in `KIN_RUST_DATAPLANE_PLATFORMS`.
-    /// Enabling `anthropic` automatically covers `ApiDirect(Anthropic)`, `codex` covers
-    /// `ApiDirect(OpenAiChat | OpenAiResponses)`, `gemini` covers `ApiDirect(Gemini)`, and
-    /// `api` explicitly covers all three `ApiDirect` protocols.
-    pub fn allows_target_channel(&self, channel: TargetChannel) -> bool {
-        match channel {
-            TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm => self.anthropic,
-            TargetChannel::CodexOAuth => self.codex,
-            TargetChannel::GeminiCrag => self.gemini,
-            TargetChannel::GoogleAiPlan => true,
-            TargetChannel::ApiDirect(WireProtocol::Anthropic) => self.api || self.anthropic,
-            TargetChannel::ApiDirect(WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses) => {
-                self.api || self.codex
-            }
-            TargetChannel::ApiDirect(WireProtocol::Gemini) => self.api || self.gemini,
-        }
-    }
-}
-
 /// Explicit request-level override for Gemini transport selection (standalone access point
 /// `/v1/google-ai-plan/*` or optional `x-vm2api-gemini-transport` header).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -306,13 +270,23 @@ pub struct UnifiedRequestContext {
     pub api_key: ApiKeyAuthRecord,
     pub client_ip: Option<CompactString>,
     pub device_id: Option<CompactString>,
-    pub enabled_platforms: EnabledTargetPlatforms,
+}
+
+impl UnifiedRequestContext {
+    /// After commit, cancellation, refusals and billing read the shared JSON
+    /// document. Only the retry path needs the original wire bytes.
+    pub(super) fn committed_stream_context(&self) -> Self {
+        Self {
+            raw_body: Bytes::new(),
+            ..self.clone()
+        }
+    }
 }
 
 /// Outcome of `FailoverRunner::execute_unified`.
 #[derive(Debug)]
 pub enum UnifiedExecutionOutcome {
-    /// Target platform is disabled in `KIN_RUST_DATAPLANE_PLATFORMS`; caller should proxy to Node.
+    /// An extension handed this request to another node (`KeyScopeOverlay::delegate_to_node`).
     FallbackToNode,
     /// Immediate HTTP JSON response (e.g. non-streaming completion, count_tokens, or localized error).
     Immediate(RenderedClientResponse),
@@ -521,6 +495,40 @@ pub(super) fn pool_chain_supports_model_family(
         }
         cur = next_pool;
     }
+}
+
+/// Which kinds of node the origin pool and its fallbacks hold for a Gemini request:
+/// `(Google accounts, anything else)`. `allowed` empty = no restriction.
+pub(super) fn pool_chain_gemini_backends(
+    snap: &scheduler_core::snapshot::IndexedSnapshot,
+    origin_pool_id: &str,
+    scope: &scheduler_proto::ApiKeyScope,
+    allowed: &[NodeKey],
+    serves: &dyn Fn(&NodeKey) -> bool,
+) -> (bool, bool) {
+    let (mut accounts, mut others) = (false, false);
+    let mut visited: Vec<&str> = Vec::with_capacity(3);
+    let mut next = snap.resolve_authorized_pool(origin_pool_id, scope).ok();
+    while let Some(pool) = next {
+        visited.push(pool.id.as_str());
+        for m in pool.members.iter().filter(|m| m.enabled) {
+            if !allowed.is_empty() && !allowed.contains(&m.node_key) {
+                continue;
+            }
+            if m.node_type == NodeType::GeminiEnv {
+                accounts = true;
+            } else {
+                others = others || serves(&m.node_key);
+            }
+        }
+        next = pool
+            .fallback_pool_id
+            .as_deref()
+            .filter(|id| visited.len() < 3 && !visited.contains(id))
+            .and_then(|id| snap.resolve_authorized_pool(id, scope).ok())
+            .filter(|to| snap.fallback_prompt_allowed(pool, to));
+    }
+    (accounts, others)
 }
 
 pub(super) fn api_endpoint_matches_request(
@@ -822,14 +830,10 @@ pub(crate) fn session_affinity_first_enabled(routing_raw: &Value) -> bool {
 }
 
 pub(super) fn eager_tool_streaming_enabled(routing_raw: &Value) -> bool {
-    ["failover", "compatibility"]
-        .into_iter()
-        .find_map(|section| {
-            routing_raw
-                .get(section)?
-                .get("eager_tool_streaming")?
-                .as_bool()
-        })
+    routing_raw
+        .get("failover")
+        .and_then(|f| f.get("eager_tool_streaming"))
+        .and_then(Value::as_bool)
         .unwrap_or(true)
 }
 
@@ -971,6 +975,9 @@ pub(crate) fn resolve_gemini_model_group(
 }
 
 pub(super) fn estimate_str_tokens_cjk_aware(s: &str) -> u64 {
+    if s.is_ascii() {
+        return (s.len() as u64).div_ceil(3);
+    }
     let mut cjk = 0u64;
     let mut non_cjk_bytes = 0u64;
     for ch in s.chars() {
@@ -986,6 +993,19 @@ pub(super) fn estimate_str_tokens_cjk_aware(s: &str) -> u64 {
         }
     }
     cjk + non_cjk_bytes.div_ceil(3)
+}
+
+#[test]
+fn large_prompt_estimate_preserves_rounding_and_mixed_text() {
+    for n in [0, 1, 2, 3, 399_999, 400_000, 400_001] {
+        let mut text = "a".repeat(n);
+        assert_eq!(estimate_str_tokens_cjk_aware(&text), (n as u64).div_ceil(3));
+        text.push_str("中あ한🦀");
+        assert_eq!(
+            estimate_str_tokens_cjk_aware(&text),
+            3 + (n as u64 + 4).div_ceil(3)
+        );
+    }
 }
 
 pub(super) fn estimate_value_tokens(v: &Value) -> u64 {
@@ -1118,6 +1138,40 @@ pub fn classify_model_family_for_request(
     _routing_raw: &Value,
 ) -> Option<(ModelFamily, &'static str)> {
     classify_model_family_and_virtual_pool(endpoint_kind, model)
+}
+
+pub fn request_vendor(
+    endpoint: &InboundEndpointKind,
+    model: &str,
+    key: &ApiKeyAuthRecord,
+    fleet: &dyn FleetSnapshotStore,
+) -> &'static str {
+    let bound = bound_api_family(key, fleet);
+    let family = bound
+        .or_else(|| classify_model_family_and_virtual_pool(endpoint, model).map(|p| p.0))
+        .unwrap_or(ModelFamily::Other);
+    vendor_for_family(family, endpoint.wire_protocol())
+}
+
+pub(super) fn bound_api_family(
+    key: &ApiKeyAuthRecord,
+    fleet: &dyn FleetSnapshotStore,
+) -> Option<ModelFamily> {
+    if key.effective_category() != "api" {
+        return None;
+    }
+    let ids = key.constrained_endpoint_pins()?;
+    let [id] = ids.as_slice() else { return None };
+    let ep = fleet.get_api_endpoint(id.strip_prefix("api_endpoint:").unwrap_or(id))?;
+    api_endpoint_protocol_family(&ep.protocol)
+}
+
+pub(super) fn vendor_for_family(family: ModelFamily, protocol: WireProtocol) -> &'static str {
+    match effective_target_model_family(family, Some(protocol)) {
+        Some(ModelFamily::Gemini) => "google",
+        Some(ModelFamily::Openai) => "openai",
+        _ => "anthropic",
+    }
 }
 
 pub fn build_redactor_from_routing(routing: &Value) -> (bool, NativeRedactor) {
@@ -1296,25 +1350,8 @@ pub(crate) fn codex_kernel_options_from_routing(routing_raw: &Value) -> CodexKer
         .filter(|v| v.is_object())
         .unwrap_or(routing_raw);
     let codex = root.get("codex");
-    let ws_off = root
-        .get("websocket")
-        .and_then(|w| w.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(false);
-    let codex_ws_off = codex
-        .and_then(|c| c.get("websocket"))
-        .and_then(|w| w.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(false);
-    let explicit_http = codex
-        .and_then(|c| c.get("upstream_transport"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("http"));
-    let upstream_transport = if ws_off || codex_ws_off || explicit_http {
-        "http".to_owned()
-    } else {
-        "prefer_websocket".to_owned()
-    };
+    let upstream_transport =
+        gateway_proto::resolve_codex_upstream_transport(routing_raw).to_owned();
     let user_agent = codex
         .and_then(|c| c.get("user_agent"))
         .and_then(Value::as_str)
@@ -1586,7 +1623,6 @@ fn prompt_mask_override(
 
 pub(super) fn resolve_effective_gemini_prompt_mask_enabled(
     slot: &SlotContext,
-    is_official_agy: bool,
     policy: &ResolvedPromptPolicy,
     vm: Option<&gateway_store::VmRuntimeRecord>,
     routing: &Value,
@@ -1594,18 +1630,44 @@ pub(super) fn resolve_effective_gemini_prompt_mask_enabled(
     if !matches!(
         slot.channel,
         TargetChannel::GeminiCrag | TargetChannel::GoogleAiPlan
-    ) || (is_official_agy && slot.official_passthrough)
-    {
+    ) {
         return false;
     }
     if let Some(enabled) = prompt_mask_override(policy, vm) {
         return enabled;
     }
+    gemini_prompt_mask_for_preset(slot.persona_preset.as_deref(), routing)
+}
+
+pub fn native_interactions_mask_enabled(
+    policy: &ResolvedPromptPolicy,
+    vm: Option<&gateway_store::VmRuntimeRecord>,
+    routing: &Value,
+) -> bool {
+    if let Some(enabled) = prompt_mask_override(policy, vm) {
+        return enabled;
+    }
+    let waf = build_gemini_waf_config_from_routing(routing);
+    let (preset, _, _) = resolve_slot_prompt_flags(
+        TargetChannel::GoogleAiPlan,
+        false,
+        false,
+        false,
+        false,
+        false,
+        None,
+        None,
+        waf.persona_preset.as_deref(),
+        policy,
+    );
+    gemini_prompt_mask_for_preset(preset.as_deref(), routing)
+}
+
+fn gemini_prompt_mask_for_preset(preset: Option<&str>, routing: &Value) -> bool {
     let compat = &routing["compatibility"];
     // Existing conversations may have a frozen preset; the switches themselves are live.
     let preset = normalize_frozen_gemini_preset(
-        slot.persona_preset
-            .as_deref()
+        preset
             .or_else(|| compat["craggemini_persona_preset"].as_str())
             .or_else(|| compat["persona_preset"].as_str())
             .or_else(|| compat["preset"].as_str()),
@@ -1614,10 +1676,7 @@ pub(super) fn resolve_effective_gemini_prompt_mask_enabled(
 }
 
 /// Apply `PersonaHideConfig` deductions in-place on `FlatUsage` for unified logging & billing.
-pub(super) fn apply_persona_hide_to_flat_usage(
-    usage: &mut FlatUsage,
-    cfg: &PersonaHideConfig,
-) -> bool {
+pub fn apply_persona_hide_to_flat_usage(usage: &mut FlatUsage, cfg: &PersonaHideConfig) -> bool {
     if !cfg.is_active() {
         return false;
     }
@@ -2060,12 +2119,14 @@ pub(super) fn gemini_attempt_is_zero_mode(
         return is_zero(preset);
     }
     let extra = &draft.passthrough().extra_fields;
-    if extra
-        .get("pool_prompt_mode")
-        .and_then(Value::as_str)
-        .is_some_and(is_zero)
-    {
-        return true;
+    if let Some(pool_mode) = extra.get("pool_prompt_mode").and_then(Value::as_str) {
+        let lower = pool_mode.trim().to_ascii_lowercase();
+        if is_zero(&lower) {
+            return true;
+        }
+        if matches!(lower.as_str(), "official" | "official_full") {
+            return false;
+        }
     }
     gemini_cfg.persona_preset.as_deref().is_some_and(is_zero)
 }
@@ -2340,20 +2401,30 @@ pub(super) fn run_sanitizer_with_prefix_cache(
                     } else {
                         String::new()
                     };
-                    let signature_tag = if anthropic_cfg.preserve_thinking_signatures {
-                        ":keep-sig"
+                    let signature_tag = match anthropic_cfg.thinking_signature_policy(slot_ctx) {
+                        gateway_sanitize::anthropic::ThinkingSignaturePolicy::PreserveAll => {
+                            ":keep-sig"
+                        }
+                        gateway_sanitize::anthropic::ThinkingSignaturePolicy::PreserveTargetAccountOnly => {
+                            ":own-sig"
+                        }
+                        gateway_sanitize::anthropic::ThinkingSignaturePolicy::StripAll => {
+                            ":strip-sig"
+                        }
+                    };
+                    let replace_tag = if anthropic_cfg.should_replace_thinking_signatures(slot_ctx)
+                    {
+                        ":replace-sig"
                     } else {
-                        ":strip-sig"
+                        ""
                     };
                     format!(
-                        "{key_scope}:{}:{}:{seed}{pur_tag}{rg_tag}{signature_tag}",
+                        "{key_scope}:{}:{}:{seed}{pur_tag}{rg_tag}{signature_tag}{replace_tag}",
                         slot_ctx.slot_id, slot_ctx.account_id
                     )
                 })
                 .unwrap_or_default();
-            let pol_digest = serde_json::to_value(anthropic_cfg)
-                .map(|v| compute_policy_digest(&v))
-                .unwrap_or_default();
+            let pol_digest = compute_policy_digest(&anthropic_cfg.prefix_cache_policy_value());
             Some((ch, "anthropic", scoped_key, pol_digest))
         }
         TargetChannel::GeminiCrag | TargetChannel::ApiDirect(WireProtocol::Gemini) => {
@@ -2494,13 +2565,38 @@ pub(super) fn run_sanitizer_with_prefix_cache(
         ))
     });
 
+    // Defer ephemeral thinking-signature pool replacement until after prefix-cache staging &
+    // materialization so cached assistant turns stay diff-only `Passthrough` records (never
+    // storing random pool picks or blowing past the 512 KiB override cap) and replacement runs
+    // once per inbound request against the live pool.
+    let defer_anthropic_sig_replace = raw_snapshot.is_some()
+        && matches!(
+            target_channel,
+            TargetChannel::CcNativeCrag
+                | TargetChannel::CcNativeShm
+                | TargetChannel::ApiDirect(WireProtocol::Anthropic)
+        )
+        && anthropic_cfg.should_replace_thinking_signatures(slot_ctx);
+
     // Run live platform pre-sanitizer (populating `draft.id_map` and sanitizing tail turns).
     match target_channel {
         TargetChannel::CcNativeCrag
         | TargetChannel::CcNativeShm
         | TargetChannel::ApiDirect(WireProtocol::Anthropic) => {
-            ConfiguredAnthropicPreSanitizer::new(anthropic_cfg.clone())
-                .sanitize(draft, slot_ctx)?;
+            if defer_anthropic_sig_replace {
+                gateway_sanitize::anthropic::AnthropicPreSanitizer
+                    .sanitize_with_config_deferring_signature_replacement(
+                        draft,
+                        slot_ctx,
+                        anthropic_cfg,
+                    )?;
+            } else {
+                gateway_sanitize::anthropic::AnthropicPreSanitizer.sanitize_with_config(
+                    draft,
+                    slot_ctx,
+                    anthropic_cfg,
+                )?;
+            }
         }
         TargetChannel::CodexOAuth
         | TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
@@ -2631,7 +2727,17 @@ pub(super) fn run_sanitizer_with_prefix_cache(
         prepared.commit_builder.stop_turns();
     }
 
-    Ok(Some((ch, prepared.commit_builder.build())))
+    let commit = prepared.commit_builder.build();
+    drop(cache);
+    if defer_anthropic_sig_replace {
+        gateway_sanitize::anthropic::AnthropicPreSanitizer::replace_thinking_signatures_in_draft(
+            draft,
+            slot_ctx,
+            &anthropic_cfg.thinking_signature_pool,
+        );
+    }
+
+    Ok(Some((ch, commit)))
 }
 
 // ============================================================================

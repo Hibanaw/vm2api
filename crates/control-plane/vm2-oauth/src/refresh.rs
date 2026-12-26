@@ -9,14 +9,12 @@
 //! none may be skipped:
 //! 1. only the leader runs the background monitor ([`crate::monitor`]);
 //! 2. per-slot serializer in this process ([`SlotSerial`]; the slot actor can provide it);
-//! 3. cross-process host lock `<project>/data/run/oauth-refresh/<slot>.lock` (flock): a second vm2d (blue/green
-//!    overlap) waits here and then sees the rotated token;
+//! 3. cross-process host lock `<project>/data/run/oauth-refresh/<slot>.lock` (flock) so a second
+//!    gateway during blue/green overlap waits here and then sees the rotated token;
 //! 4. optional PG advisory lock ([`OauthStore::try_refresh_advisory_lock`]);
-//! 5. under the locks the credential is re-read: rotated or no longer due ⇒ no process is started;
-//! 6. `kin-worker oauth refresh --attempt-guard`: Go takes `credentials.json.lock` and keeps the
-//!    `.refresh-attempt` journal; an unresolved earlier send is never repeated.
-//!
-//! Nothing here sends a request to the token endpoint (see tests/no_self_refresh.rs).
+//! 5. re-read the credential and skip rotation if another caller already refreshed it;
+//! 6. the in-process executor takes `credentials.json.lock` and keeps the Go-compatible
+//!    `.refresh-attempt` journal. An unresolved earlier send is never repeated.
 
 use std::collections::HashMap;
 use std::fs;
@@ -38,7 +36,7 @@ use crate::mode;
 use crate::revocation::{self, DeadSlotReapConfig, REFRESH_SKEW_MS};
 use crate::serial::{KeyedSerializer, SlotSerial};
 use crate::store::{NoStore, OauthStore};
-use crate::worker::{EgressView, WorkerCall, WorkerExecutor, WorkerOp, WorkerTarget};
+use crate::worker::{EgressView, WorkerCall, WorkerExecutor, WorkerOp};
 
 /// `Date.now()` source.
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -56,16 +54,6 @@ pub struct SlotRef {
     /// `<project>/vms/<id>/cli-home`.
     pub home_dir: PathBuf,
     pub egress: EgressView,
-}
-
-impl SlotRef {
-    fn target(&self) -> WorkerTarget {
-        WorkerTarget {
-            vm_id: self.vm_id.clone(),
-            home_dir: Some(self.home_dir.clone()),
-            egress: self.egress.clone(),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -93,7 +81,7 @@ impl Default for EnsureOptions {
 pub struct EnsureOutcome {
     pub mapped: Value,
     pub raw: Option<Value>,
-    /// A `kin-worker oauth refresh` process was started for this call.
+    /// The guarded refresh executor ran for this call.
     pub spawned: bool,
 }
 
@@ -117,15 +105,6 @@ pub type VmUpdate = Box<dyn for<'a> FnOnce(&'a mut Value) + Send>;
 #[async_trait::async_trait]
 pub trait SlotRecordWriter: Send + Sync {
     async fn update_vm(&self, vm_id: &str, f: VmUpdate) -> Result<(), String>;
-}
-
-pub struct NoRecordWriter;
-
-#[async_trait::async_trait]
-impl SlotRecordWriter for NoRecordWriter {
-    async fn update_vm(&self, _vm_id: &str, _f: VmUpdate) -> Result<(), String> {
-        Ok(())
-    }
 }
 
 /// Error code of a guarded import refused because the disk credential is newer (SAFEFIX M3).
@@ -172,7 +151,7 @@ impl FileLock {
 }
 
 /// Go's `credentials.json.lock` (worker/internal/credential/store.go `Store.LockPath`).
-fn go_lock_path(cred_file: &Path) -> PathBuf {
+pub(crate) fn go_lock_path(cred_file: &Path) -> PathBuf {
     let mut p = cred_file.as_os_str().to_os_string();
     p.push(credfile::LOCK_SUFFIX);
     PathBuf::from(p)
@@ -313,7 +292,7 @@ fn remember(map: &NegativeMap, cache_ms: u64, key: &str, outcome: &EnsureOutcome
     }
 }
 
-/// The refresh single writer. One per vm2d process; cheap to share (`Arc`).
+/// The refresh single writer, shared by all callers in a gateway process.
 pub struct RefreshCoordinator {
     pub executor: Arc<WorkerExecutor>,
     serial: Arc<dyn SlotSerial>,
@@ -385,7 +364,7 @@ struct LockedCtx {
 }
 
 impl LockedCtx {
-    /// Bound `kin-worker` timeout so `worker_elapsed + publish_budget` strictly fits inside
+    /// Bound exchange timeout so `worker_elapsed + publish_budget` strictly fits inside
     /// `host_lock_timeout` with [`crate::worker::REFRESH_LOCK_SAFETY_MARGIN`] headroom.
     fn bounded_worker_timeout_ms(&self, requested: Option<u64>) -> Option<u64> {
         let reserved = self
@@ -426,7 +405,7 @@ impl LockedCtx {
         let key = slot.vm_id.clone();
         // Gate 2: one credential operation per slot in this process.
         let _turn = self.serial.acquire(&key).await;
-        // Gate 3: one per slot across vm2d processes.
+        // Gate 3: one per slot across gateway processes.
         let host_lock = match FileLock::acquire(&self.host_lock, self.host_lock_timeout).await {
             Ok(Some(l)) => l,
             Ok(None) => return lock_busy(&key),
@@ -439,7 +418,7 @@ impl LockedCtx {
             }
         };
         let lock_acquired_at = Instant::now();
-        // Gate 4: PG advisory lock (the other vm2d colour).
+        // Gate 4: PG advisory lock during blue/green overlap.
         let advisory = match self.store.try_refresh_advisory_lock(&key).await {
             Ok(Some(g)) => g,
             Ok(None) => return lock_busy(&key),
@@ -474,7 +453,63 @@ impl LockedCtx {
                 journal::token_digest(&stamp),
             );
         }
+        if outcome.ok() && truthy(outcome.mapped.get("refreshed")) {
+            self.refresh_subscription(&slot, &outcome, &snapshot).await;
+        }
         outcome
+    }
+
+    // The grant is already sealed and published. Profile failures must never turn a successful
+    // rotation into a retry, and this read cannot recursively refresh the same slot.
+    async fn refresh_subscription(
+        &self,
+        slot: &SlotRef,
+        outcome: &EnsureOutcome,
+        snapshot: &Value,
+    ) {
+        let observed_at = (self.clock)();
+        let body = outcome
+            .raw
+            .as_ref()
+            .and_then(|r| r.get("body"))
+            .unwrap_or(&Value::Null);
+        let embedded = body
+            .get("subscription_profile")
+            .or_else(|| body.get("profile"))
+            .unwrap_or(body);
+        let mut profile =
+            crate::usage_probe::oauth_subscription_from_profile(embedded, observed_at);
+        if profile["subscription_type"].is_null() {
+            let res = self
+                .executor
+                .run_read_only(
+                    slot,
+                    WorkerOp::Profile,
+                    &WorkerCall {
+                        timeout_ms: Some(5_000),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            if !truthy(res.get("ok")) {
+                // Keep the previous verified subscription until the next periodic profile read.
+                return;
+            }
+            profile =
+                crate::usage_probe::oauth_subscription_from_profile(&res["body"], observed_at);
+        } else {
+            // Some refresh responses carry only the plan, without repeating the grant identity.
+            for field in ["account_uuid", "org_uuid"] {
+                if profile[field].is_null() {
+                    profile[field] = snapshot[field].clone();
+                }
+            }
+        }
+        if !profile["subscription_type"].is_null() {
+            self.executor
+                .publisher
+                .publish_subscription(&slot.vm_id, &profile);
+        }
     }
 
     async fn retry_pending_publish_locked(
@@ -555,14 +590,14 @@ impl LockedCtx {
         {
             return EnsureOutcome::local(hit);
         }
-        // Gate 6: the Go worker, journal-guarded. The worker only refreshes inside its own 5-minute window,
+        // Gate 6: journal-guarded exchange. The executor only refreshes inside its own 5-minute window,
         // so an early (monitor) refresh has to force it. Timeout is capped inside the 60 s host lock.
         self.spawned.fetch_add(1, Ordering::SeqCst);
         let force = opts.force || opts.skew_ms > REFRESH_SKEW_MS;
         let worker_timeout_ms = self.bounded_worker_timeout_ms(opts.timeout_ms);
         let result = self
             .executor
-            .run_refresh_guarded(&slot.target(), force, worker_timeout_ms)
+            .run_refresh_guarded(slot, force, worker_timeout_ms)
             .await;
         let body = result.get("body").cloned().unwrap_or_else(|| json!({}));
         let ok = truthy(result.get("ok"));
@@ -665,7 +700,7 @@ impl RefreshCoordinator {
         }
     }
 
-    /// Number of `kin-worker oauth refresh` processes this coordinator started.
+    /// Number of guarded refresh calls this coordinator started.
     pub fn spawned_refreshes(&self) -> u64 {
         self.spawned.load(Ordering::SeqCst)
     }
@@ -743,58 +778,6 @@ impl RefreshCoordinator {
         pending_publish_active(&self.pending_publish, slot, &live)
     }
 
-    /// Idempotently retry publishing an already-sealed credential under the slot locks without
-    /// spawning `kin-worker oauth refresh`.
-    pub async fn retry_pending_publish(&self, slot: &SlotRef) -> EnsureOutcome {
-        let Some(credential) = credfile::read_worker_credential_file(&slot.home_dir) else {
-            clear_pending_publish(&self.pending_publish, slot);
-            return EnsureOutcome::local(failure_mapped(
-                400,
-                "credential_required",
-                "slot has no credential file",
-            ));
-        };
-        if !pending_publish_active(&self.pending_publish, slot, &credential) {
-            return already_fresh(&credential, (self.clock)());
-        }
-        let ctx = self.locked_ctx(&slot.vm_id);
-        let _turn = ctx.serial.acquire(&slot.vm_id).await;
-        let host_lock = match FileLock::acquire(&ctx.host_lock, ctx.host_lock_timeout).await {
-            Ok(Some(l)) => l,
-            Ok(None) => return lock_busy(&slot.vm_id),
-            Err(e) => {
-                return EnsureOutcome::local(failure_mapped(
-                    0,
-                    "oauth_refresh_lock_failed",
-                    &format!("host refresh lock unavailable (temporarily): {e}"),
-                ));
-            }
-        };
-        let lock_acquired_at = Instant::now();
-        let advisory = match ctx.store.try_refresh_advisory_lock(&slot.vm_id).await {
-            Ok(Some(g)) => g,
-            Ok(None) => return lock_busy(&slot.vm_id),
-            Err(e) => {
-                return EnsureOutcome::local(failure_mapped(
-                    0,
-                    "oauth_refresh_lock_failed",
-                    &format!("advisory refresh lock unavailable (temporarily): {e}"),
-                ));
-            }
-        };
-        let live = credfile::read_worker_credential_file(&slot.home_dir)
-            .unwrap_or_else(|| credential.clone());
-        let outcome = if pending_publish_active(&ctx.pending_publish, slot, &live) {
-            ctx.retry_pending_publish_locked(slot, &live, lock_acquired_at)
-                .await
-        } else {
-            already_fresh(&live, (ctx.clock)())
-        };
-        drop(advisory);
-        drop(host_lock);
-        outcome
-    }
-
     fn locked_ctx(&self, vm_id: &str) -> LockedCtx {
         LockedCtx {
             executor: Arc::clone(&self.executor),
@@ -812,7 +795,7 @@ impl RefreshCoordinator {
 
     /// `ensureWorkerCredential(exec, { force, skewMs })`. The locked part runs as a detached task: if the caller
     /// goes away (HTTP client hung up, monitor timeout) the refresh in flight still finishes and is saved —
-    /// killing kin-worker between the token answer and the save is what loses a rotated grant.
+    /// cancelling between the token answer and the save would lose a rotated grant.
     pub async fn ensure(&self, slot: &SlotRef, opts: &EnsureOptions) -> EnsureOutcome {
         relink(&slot.home_dir);
         let Some(credential) = credfile::read_worker_credential_file(&slot.home_dir) else {
@@ -884,7 +867,7 @@ impl RefreshCoordinator {
                 .await;
             return r.raw.unwrap_or(r.mapped);
         }
-        if op != WorkerOp::GuardProbe && auto_refresh {
+        if auto_refresh {
             if let Err(e) = credfile::assert_safe_slot_credential_paths(&slot.home_dir) {
                 return crate::worker::failure(&e.code, Some(&e.message));
             }
@@ -918,7 +901,7 @@ impl RefreshCoordinator {
                 }
             }
         }
-        self.executor.run_read_only(&slot.target(), op, call).await
+        self.executor.run_read_only(slot, op, call).await
     }
 
     /// `refreshWorkerCredentialForVm` (server.mjs:1408): ensure, then write the verdict onto vm.json through the

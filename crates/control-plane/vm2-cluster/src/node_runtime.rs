@@ -202,6 +202,27 @@ impl NodeSlotRuntime {
         .map_err(|e| e.message)
     }
 
+    /// Zero-restart push of the verified CRAG v2 auth CLI tree onto a running remote slot's
+    /// `slot-bin` (`/opt/kin-live`) bind mount.
+    pub async fn push_auth_crag_slot(&self, vm: &JsObject) -> Result<bool, String> {
+        let ns = self
+            .session(vm)
+            .await
+            .map_err(|r| r.error.unwrap_or_default())?;
+        let bs = BootSession {
+            ns: &ns,
+            rng: &*self.rng,
+        };
+        crate::node_boot::push_auth_crag_slot(
+            &bs,
+            &self.state,
+            &*self.env,
+            &JsValue::Object(vm.clone()),
+        )
+        .await
+        .map_err(|e| e.message)
+    }
+
     /// Push sanitized credentials to a **remote custom-erofs KVM** slot: first projects `0400`
     /// credentials onto the node over SFTP (`sync_credentials`), then forwards the NDJSON RPC
     /// over SSH `direct-streamlocal` into `<host.root>/vms/<id>/kvm/agent.sock` via
@@ -408,6 +429,12 @@ impl SlotRuntime for NodeSlotRuntime {
             if Self::node_of(vm).is_none() {
                 return self.inner.destroy(vm, reclaim_seat).await;
             }
+            let id = vm.get("id").map(JsValue::to_js_string).unwrap_or_default();
+            if !id.is_empty() {
+                // N2: Always invalidate cached prepared-dir entries on teardown so a reset/reboot
+                // on the same SSH connection cannot skip recreating the directory & generation marker.
+                self.state.prepared.forget_vm(&id);
+            }
             let r = destroy_remote_slot(&self.mgr, vm).await;
             let ok = r["teardownConfirmed"] == serde_json::json!(true);
             Destroy {
@@ -419,6 +446,10 @@ impl SlotRuntime for NodeSlotRuntime {
                 reclaim_pending: false,
             }
         })
+    }
+
+    fn release_stopped_seat<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, ()> {
+        self.inner.release_stopped_seat(vm)
     }
 
     fn diagnose<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Diagnosis> {

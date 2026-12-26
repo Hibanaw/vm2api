@@ -257,6 +257,7 @@ impl AttemptIdMap {
 
     // --- Tool Parameter Names (e.g. Gemini agy bridge `toolSummary` collision avoidance) ---
 
+    #[cfg(test)]
     pub fn record_tool_param_name(
         &mut self,
         tool_name: impl Into<String>,
@@ -428,6 +429,7 @@ impl AttemptIdMap {
         cache.virtual_paths_json = None;
     }
 
+    #[cfg(test)]
     pub fn to_slot_path<'a>(&'a self, client_path: &'a str) -> &'a str {
         self.virtual_paths.to_upstream(client_path)
     }
@@ -512,10 +514,6 @@ impl AttemptIdMap {
     pub fn record_git_sha(&mut self, client_sha: impl Into<String>, slot_sha: impl Into<String>) {
         self.git_shas.insert(client_sha, slot_sha);
         self.ac_cache.get_mut().git_shas = None;
-    }
-
-    pub fn to_slot_git_sha<'a>(&'a self, client_sha: &'a str) -> &'a str {
-        self.git_shas.to_upstream(client_sha)
     }
 
     pub fn to_client_git_sha<'a>(&'a self, slot_sha: &'a str) -> &'a str {
@@ -649,18 +647,6 @@ impl AttemptIdMap {
         max_vp.max(max_sha)
     }
 
-    /// True if `tail` is a non-empty strict prefix of any recorded slot `git_sha` or `virtual_path`.
-    pub fn is_incomplete_slot_token_prefix(&self, tail: &str) -> bool {
-        if tail.is_empty() {
-            return false;
-        }
-        self.git_shas
-            .upstream_to_client
-            .keys()
-            .any(|k| k.len() > tail.len() && k.starts_with(tail))
-            || self.is_incomplete_virtual_path_prefix(tail)
-    }
-
     // --- Fail-Closed Redaction Placeholder Mappings ---
 
     pub fn record_redaction(
@@ -714,6 +700,16 @@ impl AttemptIdMap {
         !self.redaction_placeholder_to_secret.is_empty()
     }
 
+    /// Tool argument deltas are embedded JSON fragments. Restore replacements
+    /// escaped for that inner JSON string, before the event is serialized.
+    pub fn json_redactions(&self) -> Self {
+        let mut escaped = Self::new();
+        for (placeholder, secret) in &self.redaction_placeholder_to_secret {
+            escaped.record_redaction(placeholder, escape_json_string_fragment(secret));
+        }
+        escaped
+    }
+
     /// Restores all recorded redaction placeholders inside a completed text chunk.
     pub fn unmask_redacted_text(&self, text: &str) -> String {
         if self.redaction_placeholder_to_secret.is_empty() || text.is_empty() {
@@ -722,32 +718,6 @@ impl AttemptIdMap {
         let table = self.get_or_compile_redaction_ac();
         apply_compiled_ac(text, &table, false).unwrap_or_else(|| text.to_owned())
     }
-}
-
-fn find_next_needle(
-    haystack: &str,
-    from: usize,
-    needle: &str,
-    hex_word_bounded: bool,
-) -> Option<usize> {
-    if !hex_word_bounded {
-        return haystack[from..].find(needle).map(|rel| from + rel);
-    }
-    let bytes = haystack.as_bytes();
-    let mut pos = from;
-    while pos + needle.len() <= haystack.len() {
-        let rel = haystack[pos..].find(needle)?;
-        let start = pos + rel;
-        let end = start + needle.len();
-        let prev_is_hex = start > 0 && bytes[start - 1].is_ascii_hexdigit();
-        let next_is_hex = end < bytes.len() && bytes[end].is_ascii_hexdigit();
-        if !prev_is_hex && !next_is_hex {
-            return Some(start);
-        }
-        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
-        pos = start + step;
-    }
-    None
 }
 
 /// Single-pass leftmost-longest replacement over `haystack`.
@@ -1112,64 +1082,6 @@ fn apply_compiled_path_ac(
     }
 }
 
-#[allow(dead_code)]
-fn replace_pairs_single_pass(
-    haystack: &str,
-    map: &HashMap<String, String>,
-    hex_word_bounded: bool,
-) -> String {
-    if map.is_empty() || haystack.is_empty() {
-        return haystack.to_owned();
-    }
-    let mut pairs: Vec<(&str, &str)> = map
-        .iter()
-        .filter(|(k, _)| {
-            !k.is_empty() && k.len() <= haystack.len() && haystack.contains(k.as_str())
-        })
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    if pairs.is_empty() {
-        return haystack.to_owned();
-    }
-    // Longest needle first so ties at the exact same byte offset always pick the longest prefix.
-    pairs.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-
-    let mut out = String::with_capacity(haystack.len());
-    let mut cursor = 0usize;
-    let mut last_emit = 0usize;
-
-    while cursor < haystack.len() {
-        let mut best: Option<(usize, usize, &str)> = None;
-        for &(needle, replacement) in &pairs {
-            if cursor + needle.len() > haystack.len() {
-                continue;
-            }
-            if let Some(start) = find_next_needle(haystack, cursor, needle, hex_word_bounded) {
-                match best {
-                    None => best = Some((start, needle.len(), replacement)),
-                    Some((best_start, _, _)) if start < best_start => {
-                        best = Some((start, needle.len(), replacement));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let Some((start, len, replacement)) = best else {
-            break;
-        };
-        out.push_str(&haystack[last_emit..start]);
-        out.push_str(replacement);
-        cursor = start + len;
-        last_emit = cursor;
-    }
-
-    if last_emit == 0 {
-        return haystack.to_owned();
-    }
-    out.push_str(&haystack[last_emit..]);
-    out
-}
-
 /// Copy-on-Write per-attempt draft derived in O(1) from `Arc<NormalizedFlatRequest>`.
 ///
 /// Any mutation in `PlatformPreSanitizer`, `NativeRedactor`, or `Downgrade` model override
@@ -1187,6 +1099,8 @@ pub struct AttemptDraft {
     semantics_override: Option<ProtocolSemantics>,
     passthrough_override: Option<PlatformPassthrough>,
     pub preserve_thinking_signatures: bool,
+    /// Optional minimum applied after the paid Anthropic API resolves its thinking budget.
+    pub anthropic_output_floor: Option<u32>,
     /// Validated caller working directory detected from the inbound request BEFORE `# Environment`
     /// or `system[]` is stripped by downstream builders.
     pub detected_caller_cwd: Option<String>,
@@ -1224,6 +1138,7 @@ impl AttemptDraft {
             semantics_override: None,
             passthrough_override: None,
             preserve_thinking_signatures: false,
+            anthropic_output_floor: None,
             detected_caller_cwd: None,
             outbound_caller_cwd: None,
             caller_cwd_resolved: false,
@@ -1250,6 +1165,7 @@ impl AttemptDraft {
             && self.semantics_override.is_none()
             && self.passthrough_override.is_none()
             && !self.preserve_thinking_signatures
+            && self.anthropic_output_floor.is_none()
             && self.id_map.is_empty()
     }
 
@@ -1263,6 +1179,7 @@ impl AttemptDraft {
             .unwrap_or(self.base.facts.requested_model.as_str())
     }
 
+    #[cfg(test)]
     pub fn set_effective_model(&mut self, model: impl Into<String>) {
         self.effective_model_override = Some(model.into());
     }
@@ -1338,11 +1255,6 @@ impl AttemptDraft {
         self.semantics_override
             .as_ref()
             .unwrap_or(&self.base.semantics)
-    }
-
-    pub fn semantics_mut(&mut self) -> &mut ProtocolSemantics {
-        self.semantics_override
-            .get_or_insert_with(|| self.base.semantics)
     }
 
     pub fn passthrough(&self) -> &PlatformPassthrough {

@@ -142,12 +142,21 @@ impl PoolLive for NoPoolLive {}
 pub trait ModelCatalog: Send + Sync {
     /// `getModelPolicy()` / `getGeminiModelPolicy()`.
     fn policy(&self, platform: Platform) -> Value;
+    /// Built-in entries for comparison only. Never write defaults while reading the editor.
+    fn claude_presets(&self) -> Value {
+        json!({})
+    }
     /// `saveModelPolicy(next)` / `saveGeminiModelPolicy(next)` (normalise, stamp, persist) → saved.
     fn save_policy(&self, platform: Platform, next: &Value) -> Value;
     /// `resetModelPolicy()` / `resetGeminiModelPolicy()` → the seeded policy.
     fn reset_policy(&self, platform: Platform) -> Value;
     /// `listPolicyModels()` / `listGeminiPolicyModels()`.
     fn policy_models(&self, platform: Platform) -> Value;
+    /// Policy ids at least one usable account was probed to offer, switched off ones included.
+    /// `None` = nothing is known, so every policy row counts.
+    fn available_models(&self, _platform: Platform) -> Option<Vec<String>> {
+        None
+    }
     /// `listOfficialModels()` (the Claude `effective` list).
     fn official_models(&self) -> Value;
     /// `listImageToolModels()` (OpenAI/GPT `image_tools` list).
@@ -229,6 +238,9 @@ pub struct ProbeFailure {
 pub trait LegacySlots: Send + Sync {
     /// `listVms(cfg.paths.project, ctx.routingConfig)`: credential-free summaries, file-name order.
     async fn list(&self) -> Vec<Value>;
+    async fn list_snapshot(&self) -> (Vec<Value>, bool) {
+        (self.list().await, true)
+    }
     /// `summarizeVm(getVm(project, id), project, routing)`; `None` = no such slot (`getVm` null).
     async fn summary(&self, id: &str) -> Option<Value>;
     /// `getActiveVmId(cfg.paths.project)` (the `vms/active.json` pointer, PG `vms.active`).

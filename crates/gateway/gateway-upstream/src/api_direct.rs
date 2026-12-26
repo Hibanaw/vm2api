@@ -16,7 +16,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
-const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+// A credential partition can go quiet while its host is busy. Evict
+// sockets before a short (5s) peer keep-alive closes them during a POST.
+// This does not change the deadline or idle limit of an active stream.
+const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
 const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 
 /// TLS verification mode included in the `ApiDirectClient` connection pool key.
@@ -35,7 +38,7 @@ struct PoolKey {
 }
 
 impl PoolKey {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn normalize(proxy_url: Option<&str>, tls_mode: UpstreamTlsMode) -> Self {
         Self::normalize_partitioned(proxy_url, tls_mode, None)
     }
@@ -214,19 +217,6 @@ impl ApiDirectClient {
         }
     }
 
-    pub fn with_pool_max_idle(connect_timeout: Duration, pool_max_idle_per_host: usize) -> Self {
-        Self {
-            clients: DashMap::new(),
-            connect_timeout,
-            pool_max_idle_per_host,
-            spec_registry: Arc::clone(global_spec_registry()),
-            sub_key_cursors: DashMap::new(),
-            sub_key_cooldowns: DashMap::new(),
-            model_cursors: DashMap::new(),
-            runtime_view: None,
-        }
-    }
-
     pub fn with_spec_registry(mut self, spec_registry: Arc<SpecRegistry>) -> Self {
         self.spec_registry = spec_registry;
         self
@@ -246,10 +236,6 @@ impl ApiDirectClient {
 
     pub fn sub_key_cooldown_until(&self, key_id: &str) -> Option<u64> {
         self.sub_key_cooldowns.get(key_id).map(|v| *v)
-    }
-
-    pub fn clear_sub_key_cooldown(&self, key_id: &str) {
-        self.sub_key_cooldowns.remove(key_id);
     }
 
     /// Return all ready sub-keys for `endpoint` at `now_ms`, excluding `excluded_key_ids`.
@@ -284,7 +270,7 @@ impl ApiDirectClient {
             .map(|k| SelectedSubKey {
                 key_id: Some(k.id.to_string()),
                 api_key: k.api_key.clone(),
-                proxy_url: k.proxy_url.clone().or_else(|| endpoint.proxy_url.clone()),
+                proxy_url: k.proxy_url.clone(),
             })
             .collect()
     }
@@ -322,16 +308,6 @@ impl ApiDirectClient {
         !self
             .ready_sub_keys(endpoint, excluded_key_ids, now_ms)
             .is_empty()
-    }
-
-    pub fn count_ready_sub_keys(
-        &self,
-        endpoint: &ApiEndpointRecord,
-        excluded_key_ids: &HashSet<String>,
-        now_ms: u64,
-    ) -> usize {
-        self.ready_sub_keys(endpoint, excluded_key_ids, now_ms)
-            .len()
     }
 
     /// Cool down a sub-key on 401, non-refusal 403, or 429 (parity with `handle-protocol.mjs:3561-3576`),
@@ -453,10 +429,12 @@ impl ApiDirectClient {
         &self.spec_registry
     }
 
+    #[cfg(test)]
     pub fn cached_pool_len(&self) -> usize {
         self.clients.len()
     }
 
+    #[cfg(test)]
     pub fn client_for_proxy(
         &self,
         proxy_url: Option<&str>,
@@ -492,7 +470,7 @@ impl ApiDirectClient {
 
         if !key.proxy_url.is_empty() {
             let proxy = reqwest::Proxy::all(&key.proxy_url)
-                .map_err(|e| GatewayError::Upstream(format!("invalid proxy url: {e}")))?;
+                .map_err(|_| GatewayError::Upstream("invalid proxy url".to_owned()))?;
             builder = builder.proxy(proxy);
         } else {
             builder = builder.no_proxy();
@@ -667,7 +645,11 @@ impl ApiDirectClient {
             }
         }
 
-        let send_fut = client.post(&url).headers(headers).body(body_bytes).send();
+        let direct = effective_ep
+            .proxy_url
+            .as_deref()
+            .is_none_or(|v| v.trim().is_empty());
+        let send_fut = send_direct(client.post(&url).headers(headers).body(body_bytes), direct);
         let resp = if first_byte_timeout.is_zero() {
             send_fut.await.map_err(|e| classify_reqwest_error(&e))?
         } else {
@@ -714,11 +696,17 @@ fn resolve_effective_endpoint_for_sub_key(
 ) -> ApiEndpointRecord {
     let mut cloned = endpoint.clone();
     cloned.api_key = selected.api_key.clone();
-    cloned.proxy_url = selected
-        .proxy_url
-        .clone()
-        .or_else(|| endpoint.proxy_url.clone());
+    cloned.proxy_url = selected.proxy_url.clone();
     cloned
+}
+
+/// Public request name used by both the endpoint catalog and the panel price fallback.
+pub fn api_endpoint_model_id(prefix: &str, alias: &str) -> String {
+    let alias = alias.trim();
+    match prefix.trim() {
+        "" => alias.to_owned(),
+        prefix => format!("{prefix}/{alias}"),
+    }
 }
 
 /// Strip an optional `<prefix>/` namespace from `model` (parity with `api-scheduler.mjs:stripPrefix`).
@@ -810,7 +798,7 @@ pub fn is_sub_key_ready(
     disable_cooling: bool,
     overlay_cooldown_until_ms: Option<u64>,
 ) -> bool {
-    if key.disabled {
+    if key.disabled || key.proxy_unavailable.is_some() {
         return false;
     }
     if disable_cooling {
@@ -823,6 +811,24 @@ pub fn is_sub_key_ready(
         (None, None) => None,
     };
     effective_cooldown.is_none_or(|until| until <= now_ms)
+}
+
+/// Client-facing reason when every key of `endpoint` is bound to a proxy that cannot be used.
+pub fn unusable_proxies_message(endpoint: &ApiEndpointRecord) -> Option<String> {
+    let mut reasons: Vec<&'static str> = Vec::new();
+    for key in endpoint.api_key_entries.iter().filter(|k| !k.disabled) {
+        let reason = key.proxy_unavailable?.message();
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    }
+    (!reasons.is_empty()).then(|| {
+        format!(
+            "渠道 {} 的密钥绑定的代理都不可用（{}），请求没有发出。请在 API 渠道页给密钥换代理，或改成直连。",
+            endpoint.id,
+            reasons.join("、")
+        )
+    })
 }
 
 /// Check whether an upstream error snippet represents a content/usage policy refusal
@@ -854,7 +860,7 @@ pub fn build_api_endpoint_telemetry_update(
         let mut ready = 0usize;
         let mut earliest: Option<u64> = None;
         for k in &endpoint.api_key_entries {
-            if k.disabled {
+            if k.disabled || k.proxy_unavailable.is_some() {
                 continue;
             }
             enabled += 1;
@@ -936,6 +942,56 @@ fn strip_suffix_ignore_ascii_case<'a>(s: &'a str, suffix: &str) -> Option<&'a st
     }
 }
 
+fn transport_io_kind(err: &reqwest::Error) -> Option<std::io::ErrorKind> {
+    use std::error::Error;
+    let mut source = err.source();
+    while let Some(e) = source {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            return Some(io.kind());
+        }
+        source = e.source();
+    }
+    None
+}
+
+// Only retry a failed direct connect that could not have delivered a
+// request. No redirects, proxy negotiation, response errors or ambiguous
+// socket writes. Both attempts share the caller's original header timeout.
+async fn send_direct(
+    request: reqwest::RequestBuilder,
+    direct: bool,
+) -> reqwest::Result<reqwest::Response> {
+    let backup = if direct { request.try_clone() } else { None };
+    let err = match request.send().await {
+        Ok(resp) => return Ok(resp),
+        Err(e) => e,
+    };
+    let kind = transport_io_kind(&err);
+    let before_write = retryable_connect(&err, direct);
+    tracing::debug!(target:"gateway_dispatch::transport",direct,connect=err.is_connect(),?kind,before_write);
+    if before_write && let Some(retry) = backup {
+        tracing::debug!(target:"gateway_dispatch::connect_retry","retrying direct connect before delivery");
+        return retry.send().await;
+    }
+    Err(err)
+}
+
+fn retryable_connect(err: &reqwest::Error, direct: bool) -> bool {
+    use std::io::ErrorKind;
+    direct
+        && err.is_connect()
+        && !err.is_timeout()
+        && matches!(
+            transport_io_kind(err),
+            Some(
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::AddrNotAvailable
+                    | ErrorKind::NetworkUnreachable
+                    | ErrorKind::HostUnreachable
+            )
+        )
+}
+
 pub fn classify_reqwest_error(err: &reqwest::Error) -> UpstreamStreamError {
     let msg = err.to_string();
     let lower = msg.to_ascii_lowercase();
@@ -947,10 +1003,9 @@ pub fn classify_reqwest_error(err: &reqwest::Error) -> UpstreamStreamError {
         UpstreamTransportKind::Tls
     } else if err.is_connect() {
         UpstreamTransportKind::Connect
-    } else if err.is_body() || err.is_decode() {
-        UpstreamTransportKind::StreamReset
     } else {
-        UpstreamTransportKind::Connect
+        // Generic send failures do not establish whether bytes were sent.
+        UpstreamTransportKind::StreamReset
     };
     UpstreamStreamError::new(kind, msg)
 }
@@ -962,6 +1017,65 @@ mod tests {
     use std::collections::BTreeMap;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn only_direct_refused_connect_is_eligible() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .build()
+            .unwrap();
+        let err = client
+            .post(format!("http://{}/", socket.local_addr().unwrap()))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(retryable_connect(&err, true));
+        assert!(!retryable_connect(&err, false));
+    }
+
+    #[tokio::test]
+    async fn lost_response_after_post_is_never_replayed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut sent = Vec::new();
+            while !sent.ends_with(b"payload") {
+                let mut chunk = [0; 512];
+                let n = socket.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                sent.extend_from_slice(&chunk[..n]);
+            }
+            drop(socket);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(250), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .build()
+            .unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(3),
+            send_direct(client.post(format!("http://{addr}/")).body("payload"), true),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(!error.is_connect());
+        assert!(!retryable_connect(&error, true));
+        assert_eq!(
+            classify_reqwest_error(&error).kind,
+            UpstreamTransportKind::StreamReset
+        );
+        server.await.unwrap();
+    }
 
     #[test]
     fn sub_key_round_robin_skips_disabled_and_cooling_and_honors_disable_cooling() {
@@ -980,6 +1094,7 @@ mod tests {
                     proxy_url: None,
                     disabled: true,
                     cooldown_until_ms: None,
+                    proxy_unavailable: None,
                 },
                 ApiEndpointKeyRecord {
                     id: CompactString::const_new("k2"),
@@ -987,6 +1102,7 @@ mod tests {
                     proxy_url: Some("http://127.0.0.1:8888".to_owned()),
                     disabled: false,
                     cooldown_until_ms: Some(now + 60_000),
+                    proxy_unavailable: None,
                 },
                 ApiEndpointKeyRecord {
                     id: CompactString::const_new("k3"),
@@ -994,6 +1110,7 @@ mod tests {
                     proxy_url: None,
                     disabled: false,
                     cooldown_until_ms: None,
+                    proxy_unavailable: None,
                 },
             ],
             ..ApiEndpointRecord::default()
@@ -1029,6 +1146,37 @@ mod tests {
             Some(Some(CompactString::const_new("all_api_keys_cooling")))
         );
         assert_eq!(tel.temp_unschedulable_until_ms, Some(Some(now + 30_000)));
+    }
+
+    #[test]
+    fn sub_key_without_a_proxy_never_borrows_the_endpoint_proxy() {
+        let key = |id: &'static str, proxy: Option<&str>| ApiEndpointKeyRecord {
+            id: CompactString::const_new(id),
+            api_key: format!("sk-{id}"),
+            proxy_url: proxy.map(str::to_owned),
+            ..ApiEndpointKeyRecord::default()
+        };
+        let mut ep = ApiEndpointRecord {
+            id: CompactString::const_new("ep-exit"),
+            enabled: true,
+            proxy_url: Some("http://127.0.0.1:8001".to_owned()),
+            api_key_entries: vec![key("a", Some("http://127.0.0.1:8001")), key("direct", None)],
+            ..ApiEndpointRecord::default()
+        };
+        let client = ApiDirectClient::default();
+        let ready = client.ready_sub_keys(&ep, &HashSet::new(), 1);
+        assert_eq!(ready[1].key_id.as_deref(), Some("direct"));
+        assert_eq!(ready[1].proxy_url, None);
+        assert_eq!(
+            resolve_effective_endpoint_for_sub_key(&ep, &ready[1]).proxy_url,
+            None
+        );
+
+        // A key whose proxy is gone is skipped; the others keep serving.
+        ep.api_key_entries[0].proxy_unavailable = Some(gateway_store::ProxyUnavailable::Deleted);
+        let ready = client.ready_sub_keys(&ep, &HashSet::new(), 1);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].key_id.as_deref(), Some("direct"));
     }
 
     #[tokio::test]

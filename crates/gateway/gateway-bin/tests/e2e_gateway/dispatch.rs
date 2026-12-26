@@ -54,18 +54,39 @@ struct Timeline {
     endpoint: String,
     matched: Option<(String, String)>,
     marks: HashMap<&'static str, Instant>,
+    cpu: HashMap<&'static str, (std::thread::ThreadId, u64)>,
+    ban_task: Option<tokio::task::Id>,
+    ban_reload: Option<bool>,
     eof: Option<tokio::sync::oneshot::Sender<()>>,
     decide_us: u64,
     queue_ms: u64,
     credentials_us: u64,
     lookup_us: u64,
 }
+impl Timeline {
+    // Worker CPU is a diagnostic only. An await can yield to another task.
+    fn worker_us(&self, start: &str, end: &str) -> Option<u64> {
+        let (a, t) = self.cpu.get(start)?;
+        let (b, u) = self.cpu.get(end)?;
+        if a != b {
+            return None;
+        }
+        u.checked_sub(*t)
+    }
+}
+
 #[derive(Clone, Default)]
 struct Probe(Arc<Mutex<HashMap<String, Timeline>>>);
 impl Probe {
     fn mark(&self, id: String, phase: &'static str, at: Instant, f: Fields) {
         let mut map = self.0.lock();
         let t = map.entry(id).or_default();
+        if phase == "risk_ban_miss" {
+            t.ban_task = tokio::task::try_id();
+            t.ban_reload = t.ban_task.map(|_| false);
+        } else if phase == "risk_publish" {
+            assert_eq!(t.ban_task.take(), tokio::task::try_id());
+        }
         // The fused engine checks Tier 1 again during review. Attribute
         // only the first config read to the pre-dispatch refusal check.
         let phase = if phase == "risk_config_ready" && t.marks.contains_key("risk_snapshot") {
@@ -77,6 +98,23 @@ impl Probe {
             t.marks.insert(phase, at).is_none(),
             "duplicate phase {phase}"
         );
+        #[cfg(target_os = "linux")]
+        if matches!(phase, "risk_identity" | "risk_refusal" | "risk_hard") {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: clock_gettime writes into a live, aligned timespec.
+            if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } == 0 {
+                t.cpu.insert(
+                    phase,
+                    (
+                        std::thread::current().id(),
+                        ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1_000,
+                    ),
+                );
+            }
+        }
         if phase == "upstream_eof"
             && let Some(tx) = t.eof.take()
         {
@@ -102,11 +140,32 @@ impl Probe {
 impl<S: Subscriber> Layer<S> for Probe {
     fn on_event(&self, e: &tracing::Event<'_>, _: Context<'_, S>) {
         let now = Instant::now();
+        // SSE can spawn a separate task below the HTTP middleware. Match
+        // the inline store call within the actual gate task on any worker.
+        if e.metadata().target() == "gateway_risk::ban_reload" {
+            let Some(task) = tokio::task::try_id() else {
+                return;
+            };
+            if let Some(t) = self
+                .0
+                .lock()
+                .values_mut()
+                .find(|t| t.ban_task == Some(task))
+            {
+                t.ban_reload = Some(true);
+            }
+            return;
+        }
         let Some(phase) = e.metadata().target().strip_prefix("gateway_dispatch::") else {
             return;
         };
         let mut f = Fields::default();
         e.record(&mut f);
+        // Batch, lease and commit events carry other identities. They are not
+        // phases of one request, and would all collide on the empty ID.
+        if f.request_id.is_empty() {
+            return;
+        }
         self.mark(std::mem::take(&mut f.request_id), phase, now, f);
     }
 }
@@ -164,6 +223,7 @@ async fn upstream(pg: &TestPg, probe: Probe) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() })
 }
 
+#[track_caller]
 fn us(t: Instant, start: Instant) -> u64 {
     t.checked_duration_since(start).unwrap().as_micros() as u64
 }
@@ -236,7 +296,7 @@ async fn one(
         // A local pool rejection has no upstream body and will never signal EOF.
         // Do not infer a refund from an ambiguous timeout or transport error.
         let rejected =
-            status == StatusCode::SERVICE_UNAVAILABLE && text.contains("pool_exhausted") && {
+            status == StatusCode::TOO_MANY_REQUESTS && text.contains("pool_overloaded") && {
                 let timelines = probe.0.lock();
                 timelines
                     .get(&ingress_id)

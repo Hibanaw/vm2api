@@ -180,13 +180,14 @@ export const POOLS_BACKEND_NOT_READY =
   '分组池后端未就绪（/api/panel/pools 返回 404）'
 
 export async function listSchedulerPools(
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  refresh = false
 ): Promise<SchedulerPool[]> {
   try {
     const res = await api<
       | { pools?: Record<string, unknown>[]; items?: Record<string, unknown>[] }
       | Record<string, unknown>[]
-    >('/api/panel/pools', { signal })
+    >(`/api/panel/pools${refresh ? '?refresh=1' : ''}`, { signal })
     const rawList = Array.isArray(res) ? res : (res?.pools ?? res?.items ?? [])
     return rawList.map(normalizePool)
   } catch (err) {
@@ -201,14 +202,18 @@ export async function listSchedulerPools(
 
 export async function getSchedulerPool(
   id: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  refresh = false
 ): Promise<SchedulerPool> {
   const res = await api<
     { pool?: Record<string, unknown>; item?: Record<string, unknown> } & Record<
       string,
       unknown
     >
-  >(`/api/panel/pools/${encodeURIComponent(id)}`, { signal })
+  >(
+    `/api/panel/pools/${encodeURIComponent(id)}${refresh ? '?refresh=1' : ''}`,
+    { signal }
+  )
   const payload =
     (res?.pool as Record<string, unknown> | undefined) ??
     (res?.item as Record<string, unknown> | undefined) ??
@@ -268,7 +273,8 @@ export async function deleteSchedulerPool(
 
 export async function replacePoolMembers(
   id: string,
-  members: SchedulerPoolMemberInput[]
+  members: SchedulerPoolMemberInput[],
+  onWarning?: (message: string) => void
 ): Promise<SchedulerPool> {
   const res = await api<
     { pool?: Record<string, unknown>; item?: Record<string, unknown> } & Record<
@@ -279,6 +285,11 @@ export async function replacePoolMembers(
     method: 'PUT',
     body: JSON.stringify({ members }),
   })
+  if (Array.isArray(res?.warnings)) {
+    for (const warning of res.warnings) {
+      if (typeof warning?.message === 'string') onWarning?.(warning.message)
+    }
+  }
   return normalizePool(
     (res?.pool as Record<string, unknown>) ??
       (res?.item as Record<string, unknown>) ??

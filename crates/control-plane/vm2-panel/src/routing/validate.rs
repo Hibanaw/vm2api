@@ -201,10 +201,12 @@ pub fn websocket(body: &Value) -> VResult {
             "codex.skip_session_gate 必须是布尔",
         ));
     }
-    if codex.contains_key("official_passthrough") && !is_bool(codex.get("official_passthrough")) {
+    if codex.contains_key("session_isolation_by_key")
+        && !is_bool(codex.get("session_isolation_by_key"))
+    {
         return Err(bad(
-            "invalid_codex_passthrough",
-            "codex.official_passthrough 必须是布尔",
+            "invalid_codex_session_isolation_by_key",
+            "codex.session_isolation_by_key 必须是布尔",
         ));
     }
     if codex.contains_key("websocket") {
@@ -233,7 +235,7 @@ pub fn websocket(body: &Value) -> VResult {
         if t.is_empty() || (!t.eq_ignore_ascii_case("auto") && !is_codex_semver3(t)) {
             return Err(bad(
                 "invalid_catalog_client_version",
-                "codex.catalog_client_version 必须是 auto 或语义版本号（例如 0.170.0 / v0.170.0）",
+                "codex.catalog_client_version 必须是 auto 或语义版本号（例如 0.180.0 / v0.180.0）",
             ));
         }
     }
@@ -275,6 +277,43 @@ pub fn websocket(body: &Value) -> VResult {
             "invalid_codex_analytics",
         )?;
     }
+    if codex.contains_key("media") {
+        let code = "invalid_codex_media";
+        let Some(media) = plain_object(codex.get("media")) else {
+            return Err(bad(code, "codex.media 必须是对象"));
+        };
+        for key in media.keys() {
+            if !vm2_core::routing::CodexMedia::KEYS.contains(&key.as_str()) {
+                return Err(bad(code, format!("codex.media.{key} 不受支持")));
+            }
+            v_bool(media, key, "codex.media", code)?;
+        }
+    }
+    if codex.contains_key("workspace_privacy") {
+        validate_enabled_toggle(
+            codex.get("workspace_privacy"),
+            "codex.workspace_privacy",
+            "invalid_codex_workspace_privacy",
+        )?;
+    }
+    if codex.contains_key("media_prices") {
+        use vm2_core::routing::CodexMediaPrices;
+        let code = "invalid_codex_media_prices";
+        let Some(prices) = plain_object(codex.get("media_prices")) else {
+            return Err(bad(code, "codex.media_prices 必须是对象"));
+        };
+        for (key, value) in prices {
+            if !CodexMediaPrices::KEYS.contains(&key.as_str()) {
+                return Err(bad(code, format!("codex.media_prices.{key} 不受支持")));
+            }
+            if CodexMediaPrices::parse_price(value).is_none() {
+                return Err(bad(
+                    code,
+                    format!("codex.media_prices.{key} 必须是不小于 0 的数字"),
+                ));
+            }
+        }
+    }
     if let Some(p) = codex.get("pool") {
         let Some(pool) = plain_object(Some(p)) else {
             return Err(bad("invalid_codex_pool", "codex.pool 必须是对象"));
@@ -313,30 +352,22 @@ pub fn websocket(body: &Value) -> VResult {
                         ));
                     }
                 }
+                "daily_image_limit" => {
+                    if !v.as_f64().as_ref().is_some_and(|v| {
+                        *v == 0.0 || (v.fract() == 0.0 && (1.0..=100000.0).contains(v))
+                    }) {
+                        return Err(bad(
+                            "invalid_codex_quota",
+                            "codex.quota.daily_image_limit is invalid",
+                        ));
+                    }
+                }
                 "limit_5h" | "limit_7d" => {
                     let ok = matches!(v, Value::Number(n) if n.as_f64().is_some_and(|f| f.is_finite() && (0.3..=1.0).contains(&f)));
                     if !ok {
                         return Err(bad(
                             "invalid_codex_quota",
                             format!("codex.quota.{k} must be between 0.3 and 1"),
-                        ));
-                    }
-                }
-                "max_concurrency" => {
-                    let ok = matches!(int_of(Some(v)), Some(n) if (1.0..=256.0).contains(&n));
-                    if !ok {
-                        return Err(bad(
-                            "invalid_codex_quota",
-                            "codex.quota.max_concurrency must be between 1 and 256",
-                        ));
-                    }
-                }
-                "account_max_concurrency" => {
-                    let ok = matches!(int_of(Some(v)), Some(n) if (1.0..=1024.0).contains(&n));
-                    if !ok {
-                        return Err(bad(
-                            "invalid_codex_quota",
-                            "codex.quota.account_max_concurrency must be between 1 and 1024",
                         ));
                     }
                 }
@@ -375,6 +406,43 @@ pub fn websocket(body: &Value) -> VResult {
             ));
         }
     }
+    let validate_limits = |field: &str, code: &str, allowed: &[&str]| -> VResult {
+        let Some(raw) = codex.get(field) else {
+            return Ok(());
+        };
+        let Some(obj) = plain_object(Some(raw)) else {
+            return Err(bad(code, format!("codex.{field} 必须是对象")));
+        };
+        for (k, v) in obj {
+            if !allowed.contains(&k.as_str()) {
+                return Err(bad(code, format!("codex.{field}.{k} 不受支持")));
+            }
+            if !v.is_u64() {
+                return Err(bad(code, format!("codex.{field}.{k} 必须是非负整数")));
+            }
+        }
+        Ok(())
+    };
+    validate_limits(
+        "ws_limits",
+        "invalid_codex_ws_limits",
+        &[
+            "global_connecting",
+            "proxy_connecting",
+            "proxy_retries_per_second",
+            "proxy_connections",
+            "fallback_after_ms",
+            "read_idle_ms",
+            "max_age_ms",
+            "idle_ttl_ms",
+            "idle_limit",
+        ],
+    )?;
+    validate_limits(
+        "ingress_limits",
+        "invalid_codex_ingress_limits",
+        &["requests", "body_mib", "images"],
+    )?;
     Ok(())
 }
 
@@ -427,6 +495,7 @@ pub fn gemini(body: &Value) -> VResult {
     };
     let code = "invalid_gemini_routing";
     v_bool(gem, "enabled", "gemini", code)?;
+    v_bool(gem, "default_google_search", "gemini", code)?;
     v_bool(gem, "official_passthrough", "gemini", code)?;
     if let Some(p) = gem.get("protocols") {
         let code = "invalid_gemini_protocols";
@@ -485,12 +554,6 @@ pub fn gemini(body: &Value) -> VResult {
                 10.0,
                 86_400.0,
                 "gemini.pool.session_idle_ttl_secs 必须是 0 或 10 到 86400 之间的整数",
-            ),
-            (
-                "eligibility_probe_interval_secs",
-                30.0,
-                3_600.0,
-                "gemini.pool.eligibility_probe_interval_secs 必须是 0 或 30 到 3600 之间的整数",
             ),
             (
                 "account_check_interval_secs",
@@ -581,15 +644,6 @@ pub fn gemini(body: &Value) -> VResult {
             "gemini.failover",
             code,
         )?;
-        v_int(
-            fo,
-            "quota_cooldown_ms",
-            5_000.0,
-            3_600_000.0,
-            "gemini.failover",
-            code,
-        )?;
-        v_bool(fo, "unschedulable_on_502", "gemini.failover", code)?;
     }
     if let Some(s) = gem.get("shm") {
         let code = "invalid_gemini_shm";
@@ -973,7 +1027,6 @@ fn waf_sanitizer(raw: &Value, p: &str) -> VResult {
         "rewrite_agent_guidelines",
         "rewrite_codemode",
         "sanitize_tools_description",
-        "apply_to_google_direct",
     ] {
         if o.contains_key(k) && !is_bool(o.get(k)) {
             return Err(bad(code, format!("{p}.{k} 必须是布尔值")));
@@ -1017,10 +1070,108 @@ pub fn anthropic(body: &Value) -> VResult {
     let Some(an) = plain_object(Some(a)) else {
         return Err(bad(code, "anthropic 必须是对象"));
     };
-    let Some(raw) = an.get("brand_sanitizer") else {
-        return Ok(());
+    if let Some(raw) = an.get("brand_sanitizer") {
+        brand_sanitizer_patch(raw, "anthropic.brand_sanitizer")?;
+    }
+    if let Some(raw) = an.get("thinking_signature_pool") {
+        thinking_signature_pool_patch(raw, "anthropic.thinking_signature_pool")?;
+    }
+    Ok(())
+}
+
+pub fn thinking_signature_pool_patch(raw: &Value, p: &str) -> VResult {
+    use vm2_core::routing::normalize::{
+        MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_ID_CHARS,
+        MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_IDS, MAX_ANTHROPIC_THINKING_SIGNATURE_CHARS,
+        MAX_ANTHROPIC_THINKING_SIGNATURES,
     };
-    brand_sanitizer_patch(raw, "anthropic.brand_sanitizer")
+    let code = "invalid_anthropic_thinking_signature_pool";
+    let Some(o) = plain_object(Some(raw)) else {
+        return Err(bad(code, format!("{p} 必须是对象")));
+    };
+    for k in keys(o) {
+        if !matches!(k.as_str(), "enabled" | "signatures" | "account_ids") {
+            return Err(bad(code, format!("{p}.{k} 不受支持")));
+        }
+    }
+    if o.contains_key("enabled") && !is_bool(o.get("enabled")) {
+        return Err(bad(code, format!("{p}.enabled 必须是布尔值")));
+    }
+    if let Some(sigs_val) = o.get("signatures") {
+        let Some(items) = sigs_val.as_array() else {
+            return Err(bad(code, format!("{p}.signatures 必须是字符串数组")));
+        };
+        if items.len() > MAX_ANTHROPIC_THINKING_SIGNATURES {
+            return Err(bad(
+                code,
+                format!("{p}.signatures 最多允许 {MAX_ANTHROPIC_THINKING_SIGNATURES} 条"),
+            ));
+        }
+        for (i, item) in items.iter().enumerate() {
+            let Some(s) = item.as_str() else {
+                return Err(bad(code, format!("{p}.signatures[{i}] 必须是字符串")));
+            };
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(bad(code, format!("{p}.signatures[{i}] 不能为空")));
+            }
+            if trimmed.chars().count() > MAX_ANTHROPIC_THINKING_SIGNATURE_CHARS {
+                return Err(bad(
+                    code,
+                    format!(
+                        "{p}.signatures[{i}] 长度不能超过 {MAX_ANTHROPIC_THINKING_SIGNATURE_CHARS} 字符"
+                    ),
+                ));
+            }
+            if trimmed.bytes().any(|b| b <= 0x1f || b == 0x7f)
+                || trimmed.chars().any(char::is_whitespace)
+            {
+                return Err(bad(
+                    code,
+                    format!("{p}.signatures[{i}] 不能包含空白或控制字符"),
+                ));
+            }
+        }
+    }
+    if let Some(ids_val) = o.get("account_ids") {
+        let Some(items) = ids_val.as_array() else {
+            return Err(bad(code, format!("{p}.account_ids 必须是字符串数组")));
+        };
+        if items.len() > MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_IDS {
+            return Err(bad(
+                code,
+                format!(
+                    "{p}.account_ids 最多允许 {MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_IDS} 个"
+                ),
+            ));
+        }
+        for (i, item) in items.iter().enumerate() {
+            let Some(s) = item.as_str() else {
+                return Err(bad(code, format!("{p}.account_ids[{i}] 必须是字符串")));
+            };
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(bad(code, format!("{p}.account_ids[{i}] 不能为空")));
+            }
+            if trimmed.chars().count() > MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_ID_CHARS {
+                return Err(bad(
+                    code,
+                    format!(
+                        "{p}.account_ids[{i}] 长度不能超过 {MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_ID_CHARS} 字符"
+                    ),
+                ));
+            }
+            if trimmed.bytes().any(|b| b <= 0x1f || b == 0x7f)
+                || trimmed.chars().any(char::is_whitespace)
+            {
+                return Err(bad(
+                    code,
+                    format!("{p}.account_ids[{i}] 不能包含空白或控制字符"),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// anthropic-brand-sanitizer.mjs:236 `validateAnthropicBrandSanitizerPatch(raw, pathPrefix)`
@@ -1167,6 +1318,34 @@ pub fn quota(body: &Value, current_quota: Js<'_>) -> VResult {
             code,
             "quota.exhaustion_guard_new_session 不能大于 quota.exhaustion_guard_stop",
         ));
+    }
+    Ok(())
+}
+
+/// The `routing.evidence` keys the panel may write, with the ranges of
+/// `EvidenceStore::normalize_evidence_config`.
+pub const EVIDENCE_RETENTION: [(&str, f64, f64); 3] = [
+    ("refusal_retain_days", 1.0, 365.0),
+    ("snapshot_retain_days", 1.0, 30.0),
+    ("max_total_mb", 64.0, 1_048_576.0),
+];
+
+/// Rejects instead of clamping: cleanup skips the whole run on a value it would have to change.
+pub fn evidence(body: &Value) -> VResult {
+    let code = "invalid_evidence_config";
+    let Some(patch) = plain_object(Some(body)).and_then(|b| b.get("evidence")) else {
+        return Ok(());
+    };
+    let Some(e) = plain_object(Some(patch)) else {
+        return Err(bad(code, "evidence 必须是对象"));
+    };
+    for (key, min, max) in EVIDENCE_RETENTION {
+        if e.contains_key(key) && !matches!(int_of(e.get(key)), Some(n) if n >= min && n <= max) {
+            return Err(bad(
+                code,
+                format!("evidence.{key} 必须是 {min}–{max} 的整数"),
+            ));
+        }
     }
     Ok(())
 }
@@ -1345,6 +1524,8 @@ pub fn redaction_strict(value: Js<'_>) -> Result<Value, Bad> {
                 "redaction.rules[{i}].regex exceeds 300 bytes"
             )));
         }
+        gateway_sanitize::redactor::compile_panel_rule(&prefix, &regex)
+            .map_err(|reason| fail(format!("redaction.rules[{i}].regex: {reason}")))?;
     }
     // The remaining checks (kinds, allow, enabled-requires) and the normalized value are the
     // lenient normalizer's (identical once the strict rule checks passed).
@@ -1471,10 +1652,7 @@ pub fn vm_config(patch: Js<'_>) -> Result<(), String> {
         )
         .is_none()
     {
-        return inv(
-            "default_computer_os",
-            "必须是 macos、linux、windows 或 auto",
-        );
+        return inv("default_computer_os", "仅支持 linux");
     }
     if p.contains_key("allow_tcg") && !is_bool(p.get("allow_tcg")) {
         return inv("allow_tcg", "必须是布尔值");
@@ -2059,6 +2237,16 @@ pub fn persona(body: &Value) -> Vec<String> {
     bool_field(&mut p, "official_cc_passthrough");
     bool_field(&mut p, "crag_strict_passthrough");
     bool_field(&mut p, "preserve_pruned_tool_results");
+    if c.contains_key("preserve_thinking_signatures")
+        && !is_bool(c.get("preserve_thinking_signatures"))
+    {
+        p.push("preserve_thinking_signatures 必须是布尔".into());
+    }
+    if c.contains_key("preserve_thinking_signatures_on_switch")
+        && !is_bool(c.get("preserve_thinking_signatures_on_switch"))
+    {
+        p.push("preserve_thinking_signatures_on_switch 必须是布尔".into());
+    }
     if c.contains_key("tool_result_prune_cache_mib")
         && !is_nullish(c.get("tool_result_prune_cache_mib"))
     {
@@ -2215,9 +2403,6 @@ pub fn inference(body: &Value) -> Vec<String> {
                 "rust",
                 "kernel",
                 "kin-kernel",
-                "go",
-                "worker",
-                "go-worker",
             ]
             .contains(&raw.as_str());
             if !ok {
@@ -2229,7 +2414,7 @@ pub fn inference(body: &Value) -> Vec<String> {
             e.push("inference.engine 必须是 rust".into());
         }
     }
-    for k in ["fallback_to_go", "strict", "eager_start", "tcp_nodelay"] {
+    for k in ["strict", "eager_start", "tcp_nodelay"] {
         if i.contains_key(k) && !is_bool(i.get(k)) {
             e.push(format!("inference.{k} 必须是布尔值"));
         }
@@ -2285,7 +2470,7 @@ pub fn inference(body: &Value) -> Vec<String> {
     if i.contains_key("crag_kernel_version") {
         let raw = str_of(i.get("crag_kernel_version")).replace('_', "-");
         let blank = ["", "inherit", "global", "default", "auto"].contains(&raw.as_str());
-        let known = ["legacy", "crag-legacy", "elf", "v2", "crag-v2"].contains(&raw.as_str());
+        let known = ["v2", "crag-v2"].contains(&raw.as_str());
         if blank {
             e.push("inference.crag_kernel_version 必须是 v2".into());
         } else if !known {

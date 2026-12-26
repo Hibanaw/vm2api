@@ -33,28 +33,37 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Select release and apply fork changes
+      - name: Select release and merge upstream for build
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED: ${{ inputs.upstream_tag }}
         run: |
           set -euo pipefail
-          base=7145e3b4872e11063a9d9ef257b074b81ea345f9
+          merged_tag="v$(cat VERSION)"
           tag=$REQUESTED
-          if [[ $GITHUB_EVENT_NAME == push ]]; then tag="v$(cat VERSION)"; fi
+          if [[ $GITHUB_EVENT_NAME == push ]]; then tag=$merged_tag; fi
           if [[ -z $tag ]]; then tag=$(gh api repos/dofastted/vm2api/releases/latest --jq .tag_name); fi
           [[ $tag =~ ^v2\.[0-9]+\.[0-9]+$ ]]
           [[ $(gh api "repos/dofastted/vm2api/releases/tags/$tag" --jq 'select(.draft == false and .prerelease == false) | .tag_name') == "$tag" ]]
-          git fetch --no-tags https://github.com/dofastted/vm2api.git "refs/tags/$tag"
-          official=$(git rev-parse 'FETCH_HEAD^{commit}')
-          git merge-base --is-ancestor "$base" "$official"
-          git merge-base --is-ancestor "$base" HEAD
-          git diff --binary "$base" HEAD -- crates web scripts/panel-upgrade.sh Dockerfile > "$RUNNER_TEMP/fork.patch"
-          git worktree add --detach "$RUNNER_TEMP/source" "$official"
+          upstream=https://github.com/dofastted/vm2api.git
+          git fetch --no-tags "$upstream" "refs/tags/$merged_tag"
+          merged=$(git rev-parse 'FETCH_HEAD^{commit}')
+          git merge-base --is-ancestor "$merged" HEAD
+          official=$merged
+          if [[ $tag != "$merged_tag" ]]; then
+            git fetch --no-tags "$upstream" "refs/tags/$tag"
+            official=$(git rev-parse 'FETCH_HEAD^{commit}')
+            git merge-base --is-ancestor "$merged" "$official"
+          fi
+          git worktree add --detach "$RUNNER_TEMP/source" HEAD
           cd "$RUNNER_TEMP/source"
+          if ! git -c user.name=ci -c user.email=ci@localhost merge --no-commit --no-ff "$official"; then
+            echo '::error::Upstream merge failed. Merge the official release into dev and resolve these conflicts before publishing.'
+            git diff --name-only --diff-filter=U
+            exit 1
+          fi
           [[ "v$(cat VERSION)" == "$tag" ]]
-          git apply --3way "$RUNNER_TEMP/fork.patch"
           digest=$(git write-tree)
           echo "version=$tag" >> "$GITHUB_OUTPUT"
           echo "tag=$tag-quota.${digest:0:12}-amd64" >> "$GITHUB_OUTPUT"

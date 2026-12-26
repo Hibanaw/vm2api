@@ -50,6 +50,11 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
         (Method::Post, "/api/panel/proxies/import", post(import)),
         (Method::Post, "/api/panel/proxies/geo", post(geo_all)),
         (Method::Post, "/api/panel/proxies/probe", post(probe_all)),
+        (
+            Method::Post,
+            "/api/panel/proxies/refresh-helpers",
+            post(refresh),
+        ),
         (Method::Get, "/api/panel/proxies/config", get(get_config)),
         (Method::Put, "/api/panel/proxies/config", put(put_config)),
         (Method::Put, "/api/panel/proxies/:id", put(update)),
@@ -137,6 +142,11 @@ pub trait EgressRunner: Send + Sync {
     fn live(&self) -> bool;
     /// `ensureProxyEgress(proxy)`; `Err(error)` on failure.
     async fn ensure(&self, proxy_id: &str) -> Result<(), String>;
+    /// Rebuild the helpers that run an older program, one at a time (vm2-hostports
+    /// `egress::replace`); its report.
+    async fn refresh_helpers(&self) -> Value {
+        json!({ "ok": true, "items": [] })
+    }
     /// `stopProxyEgress(proxyId)`.
     async fn stop(&self, proxy_id: &str);
     /// For a running slot: `setScheduleHold(maintenance, { tag: hold_tag })` → `reloadSlotReady` →
@@ -192,6 +202,20 @@ fn vm_status(ctl: &ExitController<SharedSlots>, vm_id: &str) -> Option<String> {
     })
 }
 
+fn edit_workers(
+    ctl: &ExitController<SharedSlots>,
+    out: &vm2_slot::exit_control::ExplicitOutcome,
+) -> Vec<(String, Option<String>)> {
+    // The controller rewrites every record naming the exit, even if the row's list drifted.
+    out.egress
+        .iter()
+        .filter_map(|action| match action {
+            EgressAction::ReloadSlot(id) => Some((id.clone(), vm_status(ctl, id))),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Network checks through a proxy (probe, geo, api.anthropic.com). The production implementation
 /// lives with the probe loop; the answers are Node's result objects.
 #[async_trait]
@@ -219,7 +243,60 @@ pub struct ProxyService {
     pub anthropic: parking_lot::Mutex<HashMap<String, Value>>,
     /// Exit audit sink (lifecycle events); every explicit command lands here.
     pub audit: Arc<dyn Fn(&ExitAudit) + Send + Sync>,
+    /// The newest rows + config a reader copied ([`ProxyService::pool_copy`]).
+    last_copy: parking_lot::Mutex<Arc<PoolRowsCopy>>,
+    /// Revision of the last copy taken; only advanced under `ctl`.
+    copy_revision: std::sync::atomic::AtomicU64,
+    list_copy_gate: Mutex<()>,
+    writing: tokio::sync::watch::Sender<Option<Arc<PoolRowsCopy>>>,
 }
+
+/// Lists overlapping a slow save may read the state immediately before the write.
+/// The snapshot belongs to this guard only, including on cancellation or error.
+pub struct PoolWrite<'a> {
+    ctl: tokio::sync::MutexGuard<'a, ExitController<SharedSlots>>,
+    service: &'a ProxyService,
+    before: Arc<PoolRowsCopy>,
+}
+
+impl PoolWrite<'_> {
+    pub fn rows_changed(&self) -> bool {
+        self.ctl.pool.rows() != self.before.rows.as_slice()
+    }
+}
+
+impl std::ops::Deref for PoolWrite<'_> {
+    type Target = ExitController<SharedSlots>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.ctl
+    }
+}
+
+impl std::ops::DerefMut for PoolWrite<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.ctl
+    }
+}
+
+impl Drop for PoolWrite<'_> {
+    fn drop(&mut self) {
+        // Withdraw before unlocking so a prior writer cannot clear the next one's view.
+        self.service.writing.send_replace(None);
+    }
+}
+
+/// A point-in-time copy of the pool rows + config, taken under one short `ctl` lock. Read-only
+/// views (the `/vms` pool phase, slot diagnose, the Gemini inventory) build from it off the lock.
+pub struct PoolRowsCopy {
+    pub rows: Vec<JsObject>,
+    pub config: JsObject,
+    /// Taken under `ctl`, so a higher revision is always the later pool state.
+    revision: u64,
+}
+
+/// How long a read-only view waits for `ctl` before it answers from the last copy.
+pub const POOL_READ_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl ProxyService {
     pub fn new(
@@ -230,6 +307,11 @@ impl ProxyService {
         net: Arc<dyn ProxyNet>,
         nodes: Arc<dyn NodeList>,
     ) -> Self {
+        let first = Arc::new(PoolRowsCopy {
+            rows: pool.rows().to_vec(),
+            config: pool.config.clone(),
+            revision: 0,
+        });
         Self {
             ctl: Mutex::new(ExitController::new(pool, slots)),
             persistence,
@@ -238,7 +320,98 @@ impl ProxyService {
             nodes,
             anthropic: parking_lot::Mutex::new(HashMap::new()),
             audit: Arc::new(|_| {}),
+            last_copy: parking_lot::Mutex::new(first),
+            copy_revision: std::sync::atomic::AtomicU64::new(0),
+            list_copy_gate: Mutex::new(()),
+            writing: tokio::sync::watch::channel(None).0,
         }
+    }
+
+    /// The pool rows + config for a read-only view. `ctl` is a FIFO lock that the prober and the
+    /// exit writes hold across their PostgreSQL save, so a reader waits at most `wait` and then
+    /// answers from the last copy instead of queueing behind the save (2.0.233 cutover: the
+    /// `/vms` pool phase took 1.1-17.8 s and a slot diagnose 5.5-6 s waiting here).
+    pub async fn pool_copy(&self, wait: std::time::Duration) -> Arc<PoolRowsCopy> {
+        let Ok(ctl) = tokio::time::timeout(wait, self.ctl.lock()).await else {
+            return self.last_copy.lock().clone();
+        };
+        let copy = self.copy_locked(&ctl);
+        drop(ctl);
+        self.publish_copy(copy.clone());
+        copy
+    }
+
+    pub async fn write_pool(&self) -> PoolWrite<'_> {
+        self.begin_write(self.ctl.lock().await)
+    }
+
+    pub fn try_write_pool(&self) -> Option<PoolWrite<'_>> {
+        Some(self.begin_write(self.ctl.try_lock().ok()?))
+    }
+
+    fn begin_write<'a>(
+        &'a self,
+        ctl: tokio::sync::MutexGuard<'a, ExitController<SharedSlots>>,
+    ) -> PoolWrite<'a> {
+        let before = self.copy_locked(&ctl);
+        self.writing.send_replace(Some(before.clone()));
+        PoolWrite {
+            ctl,
+            service: self,
+            before,
+        }
+    }
+
+    /// Never reuse a list from before a completed ownership change. An overlapping
+    /// writer supplies its own coherent pre-write view, not the timeout fallback.
+    pub async fn list_copy(&self) -> Arc<PoolRowsCopy> {
+        let floor = self
+            .copy_revision
+            .load(std::sync::atomic::Ordering::Acquire);
+        let _reader = self.list_copy_gate.lock().await;
+        {
+            let latest = self.last_copy.lock();
+            if latest.revision > floor {
+                return latest.clone();
+            }
+        }
+        let mut writing = self.writing.subscribe();
+        let lock = self.ctl.lock();
+        tokio::pin!(lock);
+        let ctl = loop {
+            if let Some(copy) = writing.borrow_and_update().clone() {
+                return copy;
+            }
+            tokio::select! {
+                ctl = &mut lock => break ctl,
+                _ = writing.changed() => continue,
+            }
+        };
+        let copy = self.copy_locked(&ctl);
+        drop(ctl);
+        self.publish_copy(copy.clone());
+        copy
+    }
+
+    /// A copy of the pool under the caller's `ctl` guard, stamped with the next revision.
+    pub fn copy_locked(&self, ctl: &ExitController<SharedSlots>) -> Arc<PoolRowsCopy> {
+        use std::sync::atomic::Ordering;
+        Arc::new(PoolRowsCopy {
+            rows: ctl.pool.rows().to_vec(),
+            config: ctl.pool.config.clone(),
+            revision: self.copy_revision.fetch_add(1, Ordering::AcqRel) + 1,
+        })
+    }
+
+    /// Make `copy` the fallback answer unless a later copy is already published: a reader
+    /// preempted between its copy and this call must not bring back an older pool.
+    pub fn publish_copy(&self, copy: Arc<PoolRowsCopy>) -> bool {
+        let mut last = self.last_copy.lock();
+        if copy.revision <= last.revision {
+            return false;
+        }
+        *last = copy;
+        true
     }
 
     async fn save(&self, ctl: &ExitController<SharedSlots>) -> Result<(), String> {
@@ -255,7 +428,7 @@ impl ProxyService {
     /// `px-local` was created (the caller then ensures its egress).
     pub async fn bootstrap(&self) -> Result<bool, String> {
         let nodes = self.nodes.nodes();
-        let mut ctl = self.ctl.lock().await;
+        let mut ctl = self.write_pool().await;
         let created = ctl.pool.rows().is_empty();
         if created {
             ctl.pool.pool.ensure_local_for_node(None);
@@ -456,11 +629,11 @@ async fn list(
     let role = role_of(&auth);
     let vms = facts_vms(&c.deps).await;
     let nodes = c.svc.nodes.nodes();
-    let ctl = c.svc.ctl.lock().await;
+    let copy = c.svc.list_copy().await;
     let anthropic = |p: &JsObject| anthropic_of(&c.svc, p);
     let input = SnapshotInput {
-        rows: ctl.pool.rows(),
-        config: &ctl.pool.config,
+        rows: &copy.rows,
+        config: &copy.config,
         facts: SlotFacts {
             vms: &vms,
             nodes: &nodes,
@@ -474,14 +647,18 @@ async fn list(
         None
     };
     let mut snap = panel_snapshot(&input, &role, owner.as_deref());
-    drop(ctl);
+    shape_proxy_list(&mut snap, &role, &meta.search);
+    json(StatusCode::OK, &ok(Value::Object(snap)))
+}
+
+fn shape_proxy_list(snap: &mut Map<String, Value>, role: &str, search: &str) {
     if role != "admin" {
         if let Some(Value::Object(cfg)) = snap.get_mut("config") {
             cfg.remove("dns_primary");
         }
     }
-    let params = url::form_urlencoded::parse(meta.search.trim_start_matches('?').as_bytes())
-        .collect::<Vec<_>>();
+    let params =
+        url::form_urlencoded::parse(search.trim_start_matches('?').as_bytes()).collect::<Vec<_>>();
     let get = |k: &str| {
         params
             .iter()
@@ -493,11 +670,10 @@ async fn list(
     let has_limit = raw_limit.as_deref().is_some_and(|v| !v.trim().is_empty());
     let has_offset = raw_offset.as_deref().is_some_and(|v| !v.trim().is_empty());
     if has_limit || has_offset {
-        let all = snap
-            .get("proxies")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let all = match snap.remove("proxies") {
+            Some(Value::Array(rows)) => rows,
+            _ => Vec::new(),
+        };
         let total = all.len() as f64;
         let to_num = |s: &str| vm2_store::jscompat_local::string_to_number(s);
         let parsed_offset = if has_offset {
@@ -522,7 +698,7 @@ async fn list(
         };
         let start = (offset as usize).min(all.len());
         let end = ((offset + limit) as usize).min(all.len());
-        let page: Vec<Value> = all[start..end].to_vec();
+        let page: Vec<Value> = all.into_iter().skip(start).take(end - start).collect();
         let shown = page.len() as f64;
         snap.insert("proxies".into(), Value::Array(page));
         snap.insert(
@@ -535,7 +711,106 @@ async fn list(
             }),
         );
     }
-    json(StatusCode::OK, &ok(Value::Object(snap)))
+}
+
+#[cfg(test)]
+#[test]
+fn proxy_edit_reloads_the_workers_whose_exit_was_rewritten() {
+    let mut slots = vm2_slot::exit_control::MemSlots::default();
+    for (vm, proxy) in [("vm-a", "px-1"), ("vm-b", "px-2")] {
+        slots.put(
+            vm,
+            obj_from_serde(
+                json!({"id":vm,"status":"running","proxy":{"id":proxy}})
+                    .as_object()
+                    .unwrap(),
+            ),
+        );
+    }
+    let row = JsObject::new()
+        .with("id", "px-1")
+        .with("host", "10.0.0.1")
+        .with("port", 1080.)
+        .with("enabled", true)
+        .with("bound_vm_id", "vm-b");
+    let mut ctl = ExitController::new(
+        Pool::load(&[row], None, 0),
+        SharedSlots::new(Box::new(slots), Arc::new(|| 0)),
+    );
+    let out = ctl
+        .explicit_update_proxy("px-1", &JsObject::new().with("host", "10.0.0.2"), "admin")
+        .unwrap();
+    assert_eq!(
+        edit_workers(&ctl, &out),
+        [("vm-a".into(), Some("running".into()))]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn proxy_totals_follow_the_same_slot_limit_as_binding() {
+    let row = JsObject::new().with("id", "px-1").with("enabled", true);
+    let config = JsObject::new().with("bind_limit", 2.0);
+    let mut pool = Pool::load(&[row], Some(&config), 0);
+    pool.pool.bind("px-1", "vm-a", false).unwrap();
+    pool.pool.bind("px-1", "vm-b", false).unwrap();
+    assert_eq!(pool.pool.open_seats(Some("px-1")), 0);
+    let vms = [
+        json!({"id":"vm-a"}),
+        json!({"id":"vm-b","platform":"codex"}),
+    ];
+    let snap = panel_snapshot(
+        &SnapshotInput {
+            rows: pool.rows(),
+            config: &pool.config,
+            facts: SlotFacts {
+                vms: &vms,
+                nodes: &[],
+            },
+            probing: false,
+            anthropic: &|_| None,
+        },
+        "admin",
+        None,
+    );
+    assert_eq!(snap["totals"]["codex_slots_used"], 1);
+    assert_eq!(
+        snap["totals"]["slots_used"],
+        snap["proxies"][0]["bound_count"]
+    );
+    assert_eq!(snap["totals"]["open"], 0);
+}
+
+#[cfg(test)]
+#[test]
+fn p1_proxy_page_counts_only_visible_rows_and_hides_dns() {
+    let row = |id: &str, owner: &str| {
+        let value = json!({"id": id, "owner_user_id": owner, "host": "example.test", "port": 8080});
+        obj_from_serde(value.as_object().unwrap())
+    };
+    let rows = [row("other", "b"), row("first", "a"), row("second", "a")];
+    let input = SnapshotInput {
+        rows: &rows,
+        config: &JsObject::new(),
+        facts: SlotFacts {
+            vms: &[],
+            nodes: &[],
+        },
+        probing: false,
+        anthropic: &|_| None,
+    };
+    let mut snap = panel_snapshot(&input, "user", Some("a"));
+    snap.insert("config".into(), json!({"dns_primary": "private"}));
+    shape_proxy_list(&mut snap, "user", "?limit=1&offset=1");
+    assert_eq!(snap["pagination"]["total"], 2);
+    assert_eq!(snap["pagination"]["has_more"], false);
+    assert_eq!(snap["proxies"][0]["id"], "second");
+    assert!(snap["config"].get("dns_primary").is_none());
+    let mut admin = panel_snapshot(&input, "admin", None);
+    shape_proxy_list(&mut admin, "admin", "?limit=9999&offset=50");
+    assert_eq!(admin["pagination"]["total"], 3);
+    assert_eq!(admin["pagination"]["limit"], 1000);
+    assert_eq!(admin["proxies"], json!([]));
 }
 
 /// `POST /api/panel/proxies/local`: `ensureLocal()` + `syncLocalNodes(nodes)`.
@@ -546,7 +821,7 @@ async fn ensure_local(State(state): State<PanelState>) -> Response {
     };
     let vms = facts_vms(&c.deps).await;
     let nodes = c.svc.nodes.nodes();
-    let mut ctl = c.svc.ctl.lock().await;
+    let mut ctl = c.svc.write_pool().await;
     let created = ctl.pool.pool.row(LOCAL_EGRESS_ID).is_none();
     ctl.pool.pool.ensure_local_for_node(None);
     let row = ctl
@@ -707,7 +982,7 @@ async fn import(
     let vms = facts_vms(&c.deps).await;
     let nodes = c.svc.nodes.nodes();
     let actor = actor_of(&auth);
-    let mut ctl = c.svc.ctl.lock().await;
+    let mut ctl = c.svc.write_pool().await;
     let bind_target = (!bind_vm_id.is_empty()).then_some(bind_vm_id.as_str());
     let (result, bound) = match ctl.import(&text, &extra, bind_target, &actor) {
         Ok(v) => v,
@@ -785,6 +1060,22 @@ async fn probe_all(State(state): State<PanelState>) -> Response {
     json(StatusCode::OK, &ok(r))
 }
 
+/// `POST /api/panel/proxies/refresh-helpers`: rebuild the exit helpers that run an older program
+/// (`fleet-services` calls it after an upgrade).
+async fn refresh(State(state): State<PanelState>) -> Response {
+    let c = match ctx(&state) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let egress = Arc::clone(&c.svc.egress);
+    // Its own task: a caller that goes away must not cancel a half-done rebuild.
+    let report = tokio::spawn(async move { egress.refresh_helpers().await })
+        .await
+        .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string(), "items": [] }));
+    state.pool_stream.notify_proxy_change();
+    json(StatusCode::OK, &ok(report))
+}
+
 /// `GET /api/panel/proxies/config`.
 async fn get_config(
     State(state): State<PanelState>,
@@ -817,7 +1108,7 @@ async fn put_config(State(state): State<PanelState>, body: Body) -> Response {
         Some(o) => obj_from_serde(o),
         None => JsObject::new(),
     };
-    let mut ctl = c.svc.ctl.lock().await;
+    let mut ctl = c.svc.write_pool().await;
     let previous_dns = ctl.pool.config.get("dns_primary").cloned();
     let flipped = match ctl.pool.update_config(&patch) {
         Ok(f) => f,
@@ -941,7 +1232,7 @@ async fn update(
     let vms = facts_vms(&c.deps).await;
     let nodes = c.svc.nodes.nodes();
     let actor = actor_of(&auth);
-    let mut ctl = c.svc.ctl.lock().await;
+    let mut ctl = c.svc.write_pool().await;
     let out = match ctl.explicit_update_proxy(&id, &patch, &actor) {
         Ok(o) => o,
         Err(e) => {
@@ -960,25 +1251,14 @@ async fn update(
     c.svc.emit(&out.audits);
     let row = out.row.clone().unwrap_or_default();
     let proxy = public_row(&c.svc, &ctl, &row, &vms, &nodes);
-    // Node lists the slots the row names (`result.proxy.bound_vm_ids`); the controller rewrote
-    // every slot whose record names the row (D16) and audited each.
-    let listed = vm2_slot::exit::bound_vm_ids_of(&row);
-    let connection_changed = !out.audits.is_empty()
-        || out
-            .egress
-            .iter()
-            .any(|a| matches!(a, EgressAction::ReloadSlot(_)));
-    let statuses: Vec<(String, Option<String>)> = listed
-        .iter()
-        .map(|v| (v.clone(), vm_status(&ctl, v)))
-        .collect();
+    let statuses = edit_workers(&ctl, &out);
     if c.svc.save(&ctl).await.is_err() {
         return crate::response::internal_error();
     }
     drop(ctl);
     let live = c.svc.egress.live();
     let mut egress = Value::Null;
-    if live && !listed.is_empty() {
+    if live {
         if let Some(EgressAction::Ensure(pid)) = out
             .egress
             .iter()
@@ -989,15 +1269,13 @@ async fn update(
         }
     }
     let mut workers = Vec::new();
-    if connection_changed {
-        for (vm_id, status) in statuses {
-            match reload_if_running(&c.svc, status, &vm_id, "proxy_edit_worker_reload").await {
-                Some(r) => {
-                    let ok_flag = r.get("ok") == Some(&Value::Bool(true));
-                    workers.push(json!({ "vm_id": vm_id, "ok": ok_flag, "error": if ok_flag { Value::Null } else { r.get("error").cloned().unwrap_or(Value::Null) } }));
-                }
-                None => workers.push(json!({ "vm_id": vm_id, "ok": true, "error": Value::Null })),
+    for (vm_id, status) in statuses {
+        match reload_if_running(&c.svc, status, &vm_id, "proxy_edit_worker_reload").await {
+            Some(r) => {
+                let ok_flag = r.get("ok") == Some(&Value::Bool(true));
+                workers.push(json!({ "vm_id": vm_id, "ok": ok_flag, "error": if ok_flag { Value::Null } else { r.get("error").cloned().unwrap_or(Value::Null) } }));
             }
+            None => workers.push(json!({ "vm_id": vm_id, "ok": true, "error": Value::Null })),
         }
     }
     state.pool_stream.notify_proxy_change();
@@ -1157,7 +1435,7 @@ async fn set_enabled(state: PanelState, meta: RequestMeta, on: bool) -> Response
     let id = raw_segment(&meta.path, 4);
     let vms = facts_vms(&c.deps).await;
     let nodes = c.svc.nodes.nodes();
-    let mut ctl = c.svc.ctl.lock().await;
+    let mut ctl = c.svc.write_pool().await;
     let row = match ctl.set_enabled(&id, on) {
         Ok(r) => r,
         Err(e) => return not_found(&e.to_string()),
@@ -1201,7 +1479,7 @@ async fn bind(
     let vms = facts_vms(&c.deps).await;
     let nodes = c.svc.nodes.nodes();
     let actor = actor_of(&auth);
-    let mut ctl = c.svc.ctl.lock().await;
+    let mut ctl = c.svc.write_pool().await;
     let limit = super::proxy_view::clamp_bind_limit(ctl.pool.config.get("bind_limit"), 5.0);
     let out = match ctl.explicit_bind(&id, &vm_id, &actor) {
         Ok(o) => o,
@@ -1317,7 +1595,7 @@ async fn unbind(
     let vms = facts_vms(&c.deps).await;
     let nodes = c.svc.nodes.nodes();
     let actor = actor_of(&auth);
-    let mut ctl = c.svc.ctl.lock().await;
+    let mut ctl = c.svc.write_pool().await;
     let target = (!vm_id.is_empty()).then_some(vm_id.as_str());
     let out = match ctl.explicit_unbind(&id, target, &actor) {
         Ok(o) => o,
@@ -1362,7 +1640,7 @@ async fn remove(
     let vms = facts_vms(&c.deps).await;
     let nodes = c.svc.nodes.nodes();
     let actor = actor_of(&auth);
-    let mut ctl = c.svc.ctl.lock().await;
+    let mut ctl = c.svc.write_pool().await;
     let out = match ctl.delete_proxy(&id, &[], &actor) {
         Ok(o) => o,
         Err(e) => return not_found(&e.to_string()),
@@ -1401,7 +1679,7 @@ async fn allocate(
     let vms = facts_vms(&c.deps).await;
     let nodes = c.svc.nodes.nodes();
     let actor = actor_of(&auth);
-    let mut ctl = c.svc.ctl.lock().await;
+    let mut ctl = c.svc.write_pool().await;
     let out = match ctl.explicit_allocate(&vm_id, &actor) {
         Ok(o) => o,
         Err(ControlError::VmNotFound) | Err(ControlError::Pool(_)) => {

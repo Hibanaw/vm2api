@@ -562,6 +562,39 @@ pub fn apply_failure(
         return FailureVerdict::Recorded;
     };
 
+    // Kernel-local cooldown: park the slot until it lifts. No model or node cooldown, no Sink,
+    // no `consecutive_failures`.
+    if is_kernel_local_cooldown(lease.node_type, failure)
+        && let Some(secs) = failure.retry_after_sec
+    {
+        let secs = secs.min(KERNEL_LOCAL_COOLDOWN_MAX_SEC);
+        let until = now_ms.saturating_add(secs * 1000);
+        let node_cfg = snap.and_then(|s| s.get_node(&lease.node_key));
+        let mut st = node_rt.inner.lock();
+        // Never shorten a running park or relabel a hard one.
+        let keep_running = crate::admission::temp_park_until_live(&st, node_cfg, now_ms)
+            .is_some_and(|(running, reason)| {
+                running >= until || crate::admission::is_hard_non_quota_park_reason(reason)
+            });
+        if !keep_running {
+            st.temp_unschedulable_until_ms = Some(until);
+            st.temp_unschedulable_reason =
+                Some(CompactString::const_new(KERNEL_LOCAL_COOLDOWN_SIGNATURE));
+            st.sync_fast(&node_rt.fast);
+        }
+        drop(st);
+        events.emit(
+            SchedulerEventKind::NodeCooldown,
+            Some(lease.resolved_pool_id.clone()),
+            Some(lease.node_key.clone()),
+            Some(lease.request_id.clone()),
+            Some(format!(
+                "park_sec={secs} reason={KERNEL_LOCAL_COOLDOWN_SIGNATURE}"
+            )),
+        );
+        return FailureVerdict::Recorded;
+    }
+
     if gemini_environment_conflict(lease.node_type, failure) {
         // A stale host snapshot can advertise a removed or onboarding environment.
         // Give discovery time to catch up without treating it as a revoked account.
@@ -583,6 +616,77 @@ pub fn apply_failure(
         return FailureVerdict::Recorded;
     }
 
+    // 1c. Single-model capacity / turn rate-limit (e.g. OpenAI/Codex `turn_rate_limit_exceeded`
+    //     / `"Codex is at capacity"`): cool ONLY `lease.model` on this node with a bounded short
+    //     backoff. Never trigger whole-node `node_cooldown:quota_exhausted`, never arm the
+    //     node-wide 429 sink, never overwrite account-level quota headers, and never penalize
+    //     `consecutive_failures` so healthy models on the same account (e.g. `gpt-6.3-astra`)
+    //     remain schedulable without restriction.
+    if lease.node_type != NodeType::GeminiEnv
+        && is_single_model_capacity_rate_limit_failure(failure)
+    {
+        let scope = lease.model.clone();
+        if scope.is_empty() || scope.as_str() == "*" {
+            return FailureVerdict::Recorded;
+        }
+        let dur_ms = {
+            let mut st = node_rt.inner.lock();
+            if lease.node_type == NodeType::CodexVm
+                && st
+                    .codex_grant
+                    .as_ref()
+                    .is_some_and(|g| g != &lease.codex_grant)
+            {
+                return FailureVerdict::Recorded;
+            }
+            let entry = st
+                .model_cooldowns
+                .entry(scope.clone())
+                .or_insert(ModelCooldownEntry {
+                    until_ms: 0,
+                    reason: CompactString::const_new(MODEL_CAPACITY_RATE_LIMIT_SIGNATURE),
+                    ladder_step: 0,
+                });
+            let step = if lease.is_probe_one {
+                entry.ladder_step
+            } else {
+                let s = entry.ladder_step;
+                entry.ladder_step =
+                    (entry.ladder_step + 1).min(MODEL_COOLDOWN_LADDER_MS.len() as u32 - 1);
+                s
+            };
+            let dur_ms = failure
+                .retry_after_sec
+                .filter(|&s| s > 0)
+                .map(|s| s.saturating_mul(1000).min(MODEL_CAPACITY_COOLDOWN_CAP_MS))
+                .unwrap_or(
+                    MODEL_COOLDOWN_LADDER_MS
+                        [(step as usize).min(MODEL_COOLDOWN_LADDER_MS.len() - 1)],
+                );
+            let target_until = now_ms.saturating_add(dur_ms);
+            let keep_quota_reason =
+                entry.until_ms > now_ms && entry.reason.as_str() == "quota_exhausted";
+            if entry.until_ms <= now_ms || target_until >= entry.until_ms {
+                entry.until_ms = target_until;
+                if !keep_quota_reason {
+                    entry.reason = CompactString::const_new(MODEL_CAPACITY_RATE_LIMIT_SIGNATURE);
+                }
+            }
+            st.sync_fast(&node_rt.fast);
+            dur_ms
+        };
+        events.emit(
+            SchedulerEventKind::NodeCooldown,
+            Some(lease.resolved_pool_id.clone()),
+            Some(lease.node_key.clone()),
+            Some(lease.request_id.clone()),
+            Some(format!(
+                "model={scope} dur_ms={dur_ms} reason={MODEL_CAPACITY_RATE_LIMIT_SIGNATURE}"
+            )),
+        );
+        return FailureVerdict::Recorded;
+    }
+
     if lease.node_type != NodeType::CodexVm
         && let Some(qh) = &failure.quota_headers
         && !qh.skip_live_telemetry
@@ -590,7 +694,7 @@ pub fn apply_failure(
         apply_quota_headers(&node_rt, qh);
     }
 
-    // 1c. Codex account that cannot serve the requested model (`400 ... is not supported when
+    // 1d. Codex account that cannot serve the requested model (`400 ... is not supported when
     //     using Codex with a ChatGPT account`): the account is alive, this model is just missing
     //     from it. Cool this model on this node so the retry lands on another node; repeated hits
     //     back off along the model ladder, so a persistently missing model (revoked seat, free
@@ -1770,7 +1874,22 @@ const ACCOUNT_MODEL_UNSUPPORTED_TEXT: &str =
 /// Signature the gateway stamps on that failure and the cooldown reason the scheduler stores
 /// for it, so operators can tell it apart from a generic 400.
 pub const ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE: &str = "account_model_unsupported";
+/// Signature and `model_cooldowns` reason for a single-model capacity or turn rate-limit
+/// rejection (e.g. OpenAI/Codex `turn_rate_limit_exceeded` / `"Codex is at capacity"`).
+pub const MODEL_CAPACITY_RATE_LIMIT_SIGNATURE: &str = "model_capacity_rate_limited";
+const MODEL_CAPACITY_COOLDOWN_CAP_MS: u64 = 300_000;
 pub const CODEX_AUDIO_UNSUPPORTED_SIGNATURE: &str = "codex_audio_unsupported";
+/// A 429 the slot kernel answered from its own principal cooldown: nothing went upstream and
+/// every model on the slot is refused until it lifts. The `rate_limit` wording makes the park a
+/// quota park, so a control-plane sync cannot clear it while it runs.
+pub const KERNEL_LOCAL_COOLDOWN_SIGNATURE: &str = "kernel_local_rate_limit";
+/// CRAG's own ceiling for that cooldown.
+const KERNEL_LOCAL_COOLDOWN_MAX_SEC: u64 = 600;
+
+pub fn is_kernel_local_cooldown(node_type: NodeType, f: &FailureReport) -> bool {
+    node_type == NodeType::ClaudeVm
+        && f.error_signature.as_deref() == Some(KERNEL_LOCAL_COOLDOWN_SIGNATURE)
+}
 const CODEX_AUDIO_UNSUPPORTED_TTL_MS: u64 = 5 * 60_000;
 
 /// `true` when `text` carries the Codex account-model-unsupported wording (case-insensitive).
@@ -1800,6 +1919,48 @@ fn gemini_environment_conflict(node_type: NodeType, failure: &FailureReport) -> 
     node_type == NodeType::GeminiEnv
         && failure.error_class == ErrorClass::KernelBusy
         && failure.error_signature.as_deref() == Some("gemini_environment_conflict")
+}
+
+/// `true` when an upstream error body/code describes a single-model capacity or turn-rate
+/// restriction (such as OpenAI/Codex `turn_rate_limit_exceeded` / `"Codex is at capacity"`),
+/// as opposed to account-wide 5h/7d quota exhaustion (`usage_limit_reached`).
+pub fn is_single_model_capacity_rate_limit_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("turn_rate_limit_exceeded")
+        || lower.contains("model_rate_limit_exceeded")
+        || lower.contains("codex is at capacity")
+        || lower.contains("selected model is at capacity")
+        || lower.contains("this model is at capacity")
+        || lower.contains("model is at capacity")
+        || lower.contains("model is currently at capacity")
+        || lower.contains("model is temporarily at capacity")
+        || lower.contains("model_capacity_exhausted")
+        || lower.contains("no capacity available for model")
+        || lower.contains(MODEL_CAPACITY_RATE_LIMIT_SIGNATURE)
+}
+
+/// `true` when a failure report represents a single-model capacity / turn-rate restriction
+/// that must cool only `lease.model` without triggering whole-node `quota_exhausted`,
+/// whole-node 429 sink, or whole-slot restricted state.
+pub fn is_single_model_capacity_rate_limit_failure(f: &FailureReport) -> bool {
+    (matches!(f.http_status, 429 | 503)
+        || matches!(
+            f.error_class,
+            ErrorClass::RateLimit429 | ErrorClass::QuotaExhausted
+        ))
+        && [f.error_signature.as_deref(), f.error_message.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(is_single_model_capacity_rate_limit_text)
+}
+
+/// `true` when a `model_cooldowns` reason is strictly scoped to a single model and must never
+/// elevate the whole node into a slot-wide restricted state in `/live`.
+pub(crate) fn is_single_model_only_cooldown_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        MODEL_CAPACITY_RATE_LIMIT_SIGNATURE | ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE
+    )
 }
 
 /// `true` when a failure report carries the Codex account-level "model not supported" 400.
@@ -2056,10 +2217,16 @@ pub fn unrest_node(
                     }
                 }
                 None => {
+                    // A restarted slot kernel has forgotten its own cooldown.
+                    if st.temp_unschedulable_reason.as_deref()
+                        == Some(KERNEL_LOCAL_COOLDOWN_SIGNATURE)
+                    {
+                        st.temp_unschedulable_until_ms = None;
+                        st.temp_unschedulable_reason = None;
+                    }
                     if st.node_cooldown_until_ms > 0
                         || st.permanent_unschedulable
                         || st.has_transient_ban()
-                        || st.openai_degraded_restricted
                     {
                         cleared_cooldowns += 1;
                         cleared_scopes.push(CompactString::const_new("*"));
@@ -2070,7 +2237,7 @@ pub fn unrest_node(
                     st.node_cooldown_step = 0;
                     st.permanent_unschedulable = false;
                     st.permanent_reason = None;
-                    st.openai_degraded_restricted = false;
+                    // Only the plugin's persisted recovery can lift openai_degraded.
                     if st.dataplane_locked_unschedulable
                         || (!st.schedulable
                             && is_dataplane_hard_unschedulable_reason(
@@ -2134,6 +2301,28 @@ mod tests {
     use scheduler_proto::{ModelFamily, ScopedSessionKey};
 
     #[test]
+    fn clearing_cooldowns_preserves_quality_holds() {
+        let nodes = DashMap::new();
+        let key = CompactString::const_new("codex_vm:qa");
+        let node = Arc::new(NodeRuntimeState::default());
+        {
+            let mut st = node.inner.lock();
+            st.openai_degraded_restricted = true;
+            st.node_cooldown_until_ms = 123;
+        }
+        nodes.insert(key.clone(), node.clone());
+        let ring = DirtyDeltaRing::new();
+        let events = EventRingBuffer::new("ep1");
+        for expected in [1, 0] {
+            let cleared = unrest_node(&nodes, &ring, &events, &key, None, false);
+            assert_eq!(cleared.cleared_cooldowns, expected);
+            let st = node.inner.lock();
+            assert!(st.openai_degraded_restricted);
+            assert_eq!(st.node_cooldown_until_ms, 0);
+        }
+    }
+
+    #[test]
     fn kernel_busy_records_repeated_failures_without_node_penalty() {
         let node_key = CompactString::const_new("claude_vm:n1");
         let lease = ActiveLease {
@@ -2151,6 +2340,7 @@ mod tests {
             model_group: None,
             input_audio: false,
             model_family: ModelFamily::Claude,
+            settings_family: ModelFamily::Claude,
             quota_group: None,
             provider: Provider::Anthropic,
             node_key: node_key.clone(),
@@ -2163,6 +2353,7 @@ mod tests {
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
+            daily_image_account_key: None,
             account_key: None,
             is_ephemeral_probe: false,
             is_probe_one: false,
@@ -2282,6 +2473,7 @@ mod tests {
             model_group: None,
             input_audio: false,
             model_family: ModelFamily::Openai,
+            settings_family: ModelFamily::Openai,
             quota_group: None,
             provider: Provider::Openai,
             node_key: node_key.clone(),
@@ -2294,6 +2486,7 @@ mod tests {
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
+            daily_image_account_key: None,
             account_key: None,
             is_ephemeral_probe: false,
             is_probe_one: false,
@@ -2516,6 +2709,7 @@ mod tests {
             model_group: None,
             input_audio: false,
             model_family: ModelFamily::Claude,
+            settings_family: ModelFamily::Claude,
             quota_group: None,
             session_key: ScopedSessionKey::new("pool_1", ModelFamily::Claude, "sess_1"),
             raw_session_id: None,
@@ -2524,6 +2718,7 @@ mod tests {
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
+            daily_image_account_key: None,
             account_key: None,
             is_ephemeral_probe: false,
             is_probe_one: false,
@@ -2733,6 +2928,7 @@ mod tests {
             model_group: None,
             input_audio: false,
             model_family: ModelFamily::Gemini,
+            settings_family: ModelFamily::Gemini,
             quota_group: Some(CompactString::const_new("pro")),
             provider: Provider::Google,
             node_key: nk.clone(),
@@ -2745,6 +2941,7 @@ mod tests {
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
+            daily_image_account_key: None,
             account_key: None,
             is_ephemeral_probe: false,
             is_probe_one: false,
@@ -2875,6 +3072,7 @@ mod tests {
             model_group: Some(CompactString::const_new("carbon_group")),
             input_audio: false,
             model_family: ModelFamily::Gemini,
+            settings_family: ModelFamily::Gemini,
             quota_group: Some(CompactString::const_new("pro")),
             provider: Provider::Google,
             node_key: node_key.clone(),
@@ -2887,6 +3085,7 @@ mod tests {
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
+            daily_image_account_key: None,
             account_key: None,
             is_ephemeral_probe: false,
             is_probe_one: false,
@@ -3047,6 +3246,7 @@ mod tests {
             model_group: None,
             input_audio: false,
             model_family: ModelFamily::Claude,
+            settings_family: ModelFamily::Claude,
             quota_group: None,
             provider: Provider::Anthropic,
             node_key: node_key.clone(),
@@ -3059,6 +3259,7 @@ mod tests {
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
+            daily_image_account_key: None,
             account_key: None,
             is_ephemeral_probe: false,
             is_probe_one: false,
@@ -3235,6 +3436,7 @@ mod tests {
             false,
             None,
             None,
+            None,
             11_000,
         );
         assert_eq!(cls_during.restricted_band, 2);
@@ -3258,6 +3460,7 @@ mod tests {
             false,
             false,
             false,
+            None,
             None,
             None,
             12_500,
@@ -3302,6 +3505,7 @@ mod tests {
             false,
             None,
             None,
+            None,
             15_000,
         );
         assert_eq!(
@@ -3333,5 +3537,35 @@ mod tests {
         ));
         assert!(node.inner.lock().schedulable);
         assert_eq!(node.inner.lock().unschedulable_reason, None);
+    }
+
+    #[test]
+    fn infer_error_class_503_keeps_generic_non_gemini_messages_as_server_5xx() {
+        let gem_sig = infer_error_class(&FailureReport {
+            http_status: 503,
+            error_class: ErrorClass::Unknown,
+            error_signature: Some("gemini_upstream_unavailable".to_owned()),
+            error_message: Some("upstream unavailable".to_owned()),
+            ..Default::default()
+        });
+        assert_eq!(gem_sig, ErrorClass::Overloaded529);
+
+        for msg in [
+            "Service temporarily unavailable",
+            "This service is experiencing high demand",
+        ] {
+            let generic = infer_error_class(&FailureReport {
+                http_status: 503,
+                error_class: ErrorClass::Unknown,
+                error_signature: None,
+                error_message: Some(msg.to_owned()),
+                ..Default::default()
+            });
+            assert_eq!(
+                generic,
+                ErrorClass::Server5xx,
+                "non-Gemini 503 message {msg:?} must stay Server5xx"
+            );
+        }
     }
 }

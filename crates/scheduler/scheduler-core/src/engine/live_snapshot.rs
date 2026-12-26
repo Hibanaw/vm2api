@@ -29,6 +29,24 @@ impl SchedulerEngine {
     /// 0-based `rank: Some(idx)`), and `main_pools` (`anthropic | openai | google`) summaries.
     pub fn live_snapshot(&self) -> LiveSnapshotResponse {
         let now = self.now_ms();
+        if self
+            .startup_hydration_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return LiveSnapshotResponse {
+                ok: false,
+                ts_ms: now,
+                config_version: 0,
+                active_leases: 0,
+                active_session_gates: 0,
+                global_queue_depth: 0,
+                queue_max: 0,
+                nodes: Vec::new(),
+                pools: Vec::new(),
+                main_pools: BTreeMap::new(),
+                health_breakers: None,
+            };
+        }
         let snap = self.config.load();
         let dummy_pool = PoolConfig::default();
 
@@ -78,30 +96,52 @@ impl SchedulerEngine {
         // Until a VM claims a joint wait, display the child once on the first
         // verified parent in pool ID order. An unverified pool cannot consume it.
         let mut seen_tickets = std::collections::HashSet::new();
+        // The only VM that may take a queued request, `None` when there are several.
+        let mut sole_takers = HashMap::<u64, Option<NodeKey>>::new();
         let mut waiting_pools = self.pool_queues.waiting_pool_ids();
         waiting_pools.sort_unstable();
         for pool_id in waiting_pools {
             // Queue entries outlive topology changes. Leave the shared ticket
             // for another pool if this one has no row in the current snapshot.
-            if !snap.get_pool(&pool_id).is_some_and(|pool| {
+            let Some(pool) = snap.get_pool(&pool_id).filter(|pool| {
                 pool.members
                     .iter()
                     .any(|member| member.enabled && snap.get_node(&member.node_key).is_some())
-            }) {
+            }) else {
                 continue;
-            }
+            };
             if let Some(queue) = self.pool_queues.get(&pool_id) {
                 let inner = queue.inner.lock();
                 for ticket in inner.continuing.iter().chain(&inner.normal) {
+                    if ticket.is_claimed() || ticket.tx.is_closed() {
+                        continue;
+                    }
                     if let Some(root) = &ticket.queued_root
-                        && !ticket.is_claimed()
-                        && !ticket.tx.is_closed()
                         && seen_tickets.insert(ticket.ticket_id)
                     {
                         *queued.entry(root.clone()).or_default() += 1;
                     }
+                    for member in &pool.members {
+                        if !snap
+                            .get_node(&member.node_key)
+                            .is_some_and(|node| ticket.accepts(pool, member, node))
+                        {
+                            continue;
+                        }
+                        let taker = sole_takers
+                            .entry(ticket.ticket_id)
+                            .or_insert_with(|| Some(member.node_key.clone()));
+                        if taker.as_ref() != Some(&member.node_key) {
+                            *taker = None;
+                            break;
+                        }
+                    }
                 }
             }
+        }
+        let mut node_waiters = node_gate_waiters;
+        for node in sole_takers.into_values().flatten() {
+            *node_waiters.entry(node).or_default() += 1;
         }
         let mut nodes: Vec<LiveNodeSnapshot> = snap
             .raw
@@ -112,6 +152,7 @@ impl SchedulerEngine {
                 let mut queued_for = |key: &scheduler_proto::ScopedSessionKey| {
                     children.remove(key).unwrap_or(0) + queued.remove(key).unwrap_or(0)
                 };
+                let session_queue_depth = node_waiters.get(&cfg.node_key).copied().unwrap_or(0);
                 let cap = &cfg.capacity;
                 let max_primary = cap.max_primary_sessions.unwrap_or(0);
                 let max_subagents = cap.max_subagents_per_session;
@@ -130,9 +171,10 @@ impl SchedulerEngine {
                     member_order: 0,
                 };
                 let health_mode = snap.raw.credential_health.mode_for_node_type(cfg.node_type);
-                let health_verdict = (health_mode != CredentialHealthMode::Off)
-                    .then(|| self.health_tracker.verdict_json_for(&cfg.node_key, now))
-                    .flatten();
+                let health_verdict = (health_mode != CredentialHealthMode::Off
+                    || self.health_tracker.uses_gemini_model_test(&cfg.node_key))
+                .then(|| self.health_tracker.verdict_json_for(&cfg.node_key, now))
+                .flatten();
                 if let Some(rt) = self.nodes.get(&cfg.node_key) {
                     let st = rt.inner.lock();
                     let weight_tier = cfg
@@ -149,6 +191,7 @@ impl SchedulerEngine {
                         false,
                         false,
                         Some(&self.daily_ledger),
+                        None,
                         Some(&self.account_caps),
                         now,
                     );
@@ -184,7 +227,6 @@ impl SchedulerEngine {
                             });
                         }
                     }
-                    let mut codex_recent_count = 0u32;
                     for (sk, h) in &st.held_seats {
                         if h.held_until_ms > now && st.can_be_idle(sk) {
                             sessions.push(LiveSessionEntry {
@@ -202,7 +244,6 @@ impl SchedulerEngine {
                     if cfg.node_type == NodeType::CodexVm && !st.codex_recent_sessions.is_empty() {
                         for (key, recent) in &st.codex_recent_sessions {
                             if recent.held_until_ms > now && !st.has_seat_for(key, now) {
-                                codex_recent_count = codex_recent_count.saturating_add(1);
                                 sessions.push(LiveSessionEntry {
                                     session_id: key.session_id.clone(),
                                     inflight: 0,
@@ -226,9 +267,6 @@ impl SchedulerEngine {
                             .then_with(|| a.session_id.cmp(&b.session_id))
                     });
                     let occupied_sessions_count = st.occupied_seat_count_at(now);
-                    let occupied_primary_count = st
-                        .occupied_primary_seat_count_at(now)
-                        .saturating_add(codex_recent_count);
                     let mut model_cooldowns: Vec<LiveModelCooldownEntry> = st
                         .model_cooldowns
                         .iter()
@@ -261,30 +299,38 @@ impl SchedulerEngine {
                         node_type: cfg.node_type,
                         node_id: cfg.node_id.clone(),
                         enabled: cfg.enabled,
-                        schedulable: st.schedulable,
-                        unschedulable_reason: st.unschedulable_reason.clone(),
+                        schedulable: if st.gemini_health.is_some() {
+                            st.effective_schedulable()
+                        } else {
+                            st.schedulable
+                        },
+                        unschedulable_reason: st.effective_reason(),
                         in_flight: st.in_flight,
                         external_in_flight: st.external_in_flight,
                         effective_in_flight: st.effective_in_flight(),
                         max_concurrency: cap.max_concurrency,
                         effective_max_concurrency: st.effective_max_concurrency(cap),
+                        sticky_overflow: cap.sticky_overflow,
+                        sticky_overflow_usable: st.usable_overflow(cfg),
+                        sticky_overflow_limit: st.overflow_limit(cfg),
                         kernel_busy: st.kernel_busy,
                         kernel_ready_slots: st.kernel_ready_slots_at(now),
                         online_sessions: Some(st.online_root_count()),
                         held_sessions: Some(
                             occupied_sessions_count.saturating_sub(st.online_root_count()),
                         ),
-                        // Legacy clients include recent history in the list total.
-                        active_sessions: occupied_sessions_count.saturating_add(codex_recent_count),
+                        // Idle sessions count only against a Codex conversation window.
+                        active_sessions: if cap.max_sessions > 0 {
+                            occupied_sessions_count
+                        } else {
+                            st.online_root_count()
+                        },
                         max_sessions: cap.max_sessions,
-                        active_primary_sessions: occupied_primary_count,
+                        active_primary_sessions: st.online_root_count(),
                         max_primary_sessions: max_primary,
                         max_subagents_per_session: max_subagents,
                         sessions,
-                        session_queue_depth: node_gate_waiters
-                            .get(&cfg.node_key)
-                            .copied()
-                            .unwrap_or(0),
+                        session_queue_depth,
                         recent_rpm: st.recent_rpm_at(now),
                         weight_tier,
                         sub_weight,
@@ -324,6 +370,7 @@ impl SchedulerEngine {
                         false,
                         false,
                         Some(&self.daily_ledger),
+                        None,
                         Some(&self.account_caps),
                         now,
                     );
@@ -341,6 +388,9 @@ impl SchedulerEngine {
                         effective_in_flight: 0,
                         max_concurrency: cap.max_concurrency,
                         effective_max_concurrency: cap.max_concurrency,
+                        sticky_overflow: cap.sticky_overflow,
+                        sticky_overflow_usable: cap.sticky_overflow,
+                        sticky_overflow_limit: None,
                         kernel_busy: false,
                         kernel_ready_slots: None,
                         online_sessions: Some(0),
@@ -351,7 +401,7 @@ impl SchedulerEngine {
                         max_primary_sessions: max_primary,
                         max_subagents_per_session: max_subagents,
                         sessions,
-                        session_queue_depth: 0,
+                        session_queue_depth,
                         recent_rpm: 0,
                         weight_tier,
                         sub_weight,
@@ -496,7 +546,7 @@ impl SchedulerEngine {
                     sub_bucket: tier_rank::candidate_sub_bucket(cand),
                     in_flight: m.in_flight,
                     max_concurrency: m.max_concurrency,
-                    active_sessions: m.occupied_seats.max(m.active_sessions),
+                    active_sessions: m.active_sessions,
                     max_sessions: m.max_sessions,
                     exclude_reason: None,
                     availability_state: PoolAvailabilityState::Available,
@@ -529,7 +579,7 @@ impl SchedulerEngine {
                     sub_bucket: tier_rank::health_sub_bucket_with_quota(&m, false),
                     in_flight: m.in_flight,
                     max_concurrency: m.max_concurrency,
-                    active_sessions: m.occupied_seats.max(m.active_sessions),
+                    active_sessions: m.active_sessions,
                     max_sessions: m.max_sessions,
                     exclude_reason: Some(CompactString::const_new(legacy_reason)),
                     availability_state: PoolAvailabilityState::Unavailable,

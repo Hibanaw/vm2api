@@ -24,6 +24,7 @@ use crate::account_cap::AccountConcurrency;
 use crate::affinity::{MachineStick, SessionStick};
 use crate::clock::{Clock, SystemClock};
 use crate::daily_gate::DailySessionLedger;
+use crate::daily_image_gate::DailyImageLedger;
 use crate::delta::DirtyDeltaRing;
 use crate::events::EventRingBuffer;
 use crate::health::PoisonWindow;
@@ -87,10 +88,73 @@ struct WaitablePoolPlan {
 struct SelectionProbeBudget {
     probed: SmallVec<[NodeKey; 8]>,
     blocked: SmallVec<[NodeKey; 8]>,
+    /// The part of `blocked` where only the shared board has no unit left.
+    full: Vec<NodeKey>,
+    /// Compatible nodes beyond the probe limit. Collected for a shared line only.
+    unprobed: Vec<NodeKey>,
+    /// Place in the shared line, and the nodes it offered for this round.
+    ticket: u64,
+    turns: Vec<NodeKey>,
+    /// Nodes this session may return to above their ordinary limit.
+    returning: SmallVec<[NodeKey; 2]>,
+    blocked_index: std::collections::HashSet<NodeKey>,
+    pending_roots: Vec<std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+    deferred_seats: usize,
+    snapshot_changed: bool,
+    spill_waited: bool,
+    queue_on_snapshot_change: bool,
+    carried: Option<reserve::ReplanPermit>,
+    has_alternative: bool,
     exhausted: bool,
 }
 
 impl SelectionProbeBudget {
+    // Preserve the ordered wake subscription, but avoid a quadratic scan when
+    // a busy tier has many more nodes than the inline list holds.
+    fn is_blocked(&self, key: &NodeKey) -> bool {
+        if self.blocked_index.is_empty() {
+            self.blocked.contains(key)
+        } else {
+            self.blocked_index.contains(key)
+        }
+    }
+
+    fn block(&mut self, key: &NodeKey) {
+        if self.is_blocked(key) {
+            return;
+        }
+        self.blocked.push(key.clone());
+        if !self.blocked_index.is_empty() {
+            self.blocked_index.insert(key.clone());
+        } else if self.blocked.spilled() {
+            self.blocked_index.extend(self.blocked.iter().cloned());
+        }
+    }
+
+    fn block_full(&mut self, key: &NodeKey) {
+        if !self.is_blocked(key) {
+            self.full.push(key.clone());
+            self.block(key);
+        }
+    }
+
+    /// This gateway already runs all units it may. If the board nevertheless
+    /// offered one, step out of the line so that a peer can take it.
+    fn block_local(&mut self, key: &NodeKey) {
+        if self.turns.contains(key) {
+            self.block(key);
+        } else {
+            self.block_full(key);
+        }
+    }
+
+    fn clear_blocked(&mut self) {
+        self.full.clear();
+        self.unprobed.clear();
+        self.blocked.clear();
+        self.blocked_index.clear();
+    }
+
     /// `true` when `node_key` may be probed: it was already probed in this decision, or the
     /// budget still has room for one more distinct node.
     fn admit(&mut self, node_key: &NodeKey) -> bool {
@@ -236,6 +300,9 @@ pub struct SchedulerEngine {
     started_at: Instant,
     boot_nonce: u64,
     bootstrapped: AtomicBool,
+    // A gateway needs installed node/grant identities to restore persisted state.
+    // Config syncs and external overlays may bootstrap the graph during that read.
+    startup_hydration_pending: AtomicBool,
     control_plane_bootstrapped: AtomicBool,
     role: Mutex<Role>,
     topology_overlay: Mutex<TopologyOverlayState>,
@@ -274,6 +341,7 @@ pub struct SchedulerEngine {
     /// R7 (#4280): per-session escape cooldown deadlines (`cooldown_until_ms`), Leader-only memory.
     session_escape_cooldowns: DashMap<ScopedSessionKey, u64>,
     daily_ledger: DailySessionLedger,
+    daily_image_ledger: DailyImageLedger,
     /// Live per-account in-flight counters behind `codex.quota.account_max_concurrency`.
     account_caps: AccountConcurrency,
     health_tracker: CredentialHealthTracker,
@@ -304,6 +372,7 @@ impl SchedulerEngine {
             started_at: Instant::now(),
             boot_nonce,
             bootstrapped: AtomicBool::new(false),
+            startup_hydration_pending: AtomicBool::new(false),
             control_plane_bootstrapped: AtomicBool::new(false),
             role: Mutex::new(Role::Leader),
             topology_overlay: Mutex::new(TopologyOverlayState::default()),
@@ -332,6 +401,7 @@ impl SchedulerEngine {
             quality: QualityStats::new(),
             session_escape_cooldowns: DashMap::new(),
             daily_ledger: DailySessionLedger::new(),
+            daily_image_ledger: DailyImageLedger::new(),
             account_caps: AccountConcurrency::default(),
             health_tracker: CredentialHealthTracker::new(),
             delta_ring: Arc::new(DirtyDeltaRing::new()),
@@ -494,11 +564,27 @@ impl SchedulerEngine {
             .clone()
     }
 
+    /// Close admission before installing the first topology, including external overlays.
+    pub fn begin_startup_hydration(&self) {
+        self.startup_hydration_pending
+            .store(true, Ordering::Release);
+    }
+
+    pub fn finish_startup_hydration(&self) {
+        self.startup_hydration_pending
+            .store(false, Ordering::Release);
+    }
+
+    fn ready_for_admission(&self) -> bool {
+        self.bootstrapped.load(Ordering::Acquire)
+            && !self.startup_hydration_pending.load(Ordering::Acquire)
+    }
+
     pub fn health(&self) -> HealthResponse {
         let snap = self.config.load();
         HealthResponse {
             ok: true,
-            bootstrapped: self.bootstrapped.load(Ordering::Acquire),
+            bootstrapped: self.ready_for_admission(),
             role: *self.role.lock(),
             config_version: snap.config_version(),
             epoch: self.events.current_epoch(),
@@ -612,6 +698,15 @@ impl SchedulerEngine {
         }
         self.prune_reset_watermarks(now);
         self.daily_ledger.prune_expired(now);
+        let daily_tz = self
+            .config
+            .load()
+            .raw
+            .anthropic_quota
+            .as_ref()
+            .map(|q| q.quota.daily_session_gate.reset_timezone.clone())
+            .unwrap_or_else(|| CompactString::const_new("UTC"));
+        self.daily_image_ledger.prune_expired(now, &daily_tz);
         self.sweep_transient_bans(now);
         self.process_due_cooldown_wakeups();
         self.try_handoff_all_waiting_pools();

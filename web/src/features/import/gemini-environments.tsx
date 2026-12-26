@@ -16,7 +16,9 @@ import type {
   CredentialLifecycleSummary,
   HealthVerdict,
   LiveModelCooldown,
+  Vm,
   VmCircuit,
+  VmProxySnap,
 } from '@/types/panel-vm'
 import {
   Check,
@@ -36,6 +38,7 @@ import {
   geminiAccountErrorText,
   geminiAuthorizationLabel,
   geminiEligibilityNotice,
+  geminiLastTest,
   geminiInferenceErrorAction,
   geminiInferenceLabel,
   geminiInferenceErrorLabel,
@@ -90,7 +93,6 @@ import {
   GeminiOnboardingNotice,
   GeminiOnboardingProgress,
   type GeminiOnboarding,
-  type GeminiOnboardingGate,
 } from './gemini-onboarding'
 import {
   GEMINI_INVENTORY_KEY as QUERY_KEY,
@@ -285,12 +287,16 @@ export type GeminiComputerProfile = {
 }
 
 export type GeminiEnvironment = GeminiPanelEvidence & {
+  /** 服务端隐藏了订阅类型（受限视图）。 */
+  plan_hidden?: boolean
+  /** 服务端附带的代理快照（受限视图没有代理池可查时用）。 */
+  proxy_view?: VmProxySnap | null
   id: string
   slot_code?: string | null
   slot_seq?: number | null
   email?: string | null
   name: string
-  proxy_id: string
+  proxy_id: string | null
   telemetry_enabled?: boolean | null
   effective_telemetry_enabled?: boolean
   computer_profile?: GeminiComputerProfile | null
@@ -303,8 +309,11 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   mock?: boolean
   experimental?: boolean
   status?: string | null
-  google_account_status?:
-    'online' | 'verification_required' | 'banned' | 'unavailable' | null
+  google_account_status?: string | null
+  account_health?:
+    import('@/lib/gemini-account-status').GeminiAccountHealth | null
+  operator_disabled?: boolean
+  schedule_state?: 'on' | 'off' | 'unschedulable'
   validation_url?: string | null
   appeal_url?: string | null
   disabled_reason?: string | null
@@ -336,7 +345,13 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   oauth_imported?: boolean
   kernel_version: string | null
   max_concurrency?: number
+  concurrency_override?: boolean
+  max_sessions?: number
+  max_sessions_override?: boolean
   effective_max_concurrency?: number
+  sticky_overflow?: number
+  sticky_overflow_usable?: number
+  sticky_overflow_limit?: Vm['sticky_overflow_limit']
   active_slots?: number
   active_sessions?: number
   inflight?: number
@@ -360,7 +375,6 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   crag_license?: GeminiCragLicense | null
   /** Post-login onboarding (absent on environments authorized before it existed). */
   onboarding?: GeminiOnboarding | null
-  onboarding_gate?: GeminiOnboardingGate | null
   account: {
     state: 'ok' | 'partial' | 'error' | 'reauth_required'
     checked_at: string | null
@@ -446,7 +460,7 @@ const OAUTH_ISSUES = {
   gemini_egress_unavailable: '宿主缺少可用的 kin-egress。',
   gemini_ipv4_forwarding_unavailable: '宿主 IPv4 转发未就绪。',
   gemini_sandbox_apparmor_restricted:
-    '宿主机 AppArmor 限制了非特权 user namespace，导致 Gemini 沙箱无法启动，请前往「设置 → Gemini 维护」修复或在宿主机运行 prepare-gemini。',
+    '宿主机 AppArmor 限制了非特权 user namespace，导致 Gemini 沙箱无法启动，请前往「设置 › Google › 宿主」修复或在宿主机运行 prepare-gemini。',
   gemini_sandbox_unavailable:
     '宿主机非特权沙箱（bwrap）不可用，无法启动 Gemini 隔离进程。',
 }
@@ -503,8 +517,7 @@ export function GeminiStartupStatus({
         ) : (
           <p role='status'>
             CRAGGemini 宿主订阅未激活：OAuth
-            环境需先兑换订阅码并绑定授权名额后方可调度与测试（纯 API Key
-            模式无需授权名额）。
+            环境需先兑换订阅码并绑定授权名额后方可调度与测试。
           </p>
         )
       ) : null}
@@ -728,6 +741,13 @@ export function GeminiBasicPrefs({
     environment.max_concurrency ?? effectiveConcurrency ?? ''
   )
   const [concurrency, setConcurrency] = useState(savedConcurrency)
+  const savedSessions = String(environment.max_sessions ?? '')
+  const ownConcurrency =
+    environment.concurrency_override ?? environment.max_concurrency != null
+  const ownSessions = environment.max_sessions_override === true
+  const [sessions, setSessions] = useState(savedSessions)
+  const [customConcurrency, setCustomConcurrency] = useState(ownConcurrency)
+  const [customSessions, setCustomSessions] = useState(ownSessions)
   const [weight, setWeight] = useState(
     environment.weight != null ? String(environment.weight) : ''
   )
@@ -745,6 +765,9 @@ export function GeminiBasicPrefs({
   useEffect(() => {
     setName(environment.name || '')
     setConcurrency(savedConcurrency)
+    setSessions(savedSessions)
+    setCustomConcurrency(ownConcurrency)
+    setCustomSessions(ownSessions)
     setWeight(environment.weight != null ? String(environment.weight) : '')
     setLevelMode(
       environment.schedule_level_mode === 'manual' ? 'manual' : 'auto'
@@ -760,6 +783,9 @@ export function GeminiBasicPrefs({
     environment.id,
     environment.name,
     savedConcurrency,
+    savedSessions,
+    ownConcurrency,
+    ownSessions,
     environment.weight,
     environment.schedule_level,
     environment.schedule_level_mode,
@@ -771,12 +797,24 @@ export function GeminiBasicPrefs({
         name: name.trim(),
         schedule_level: levelMode === 'manual' ? level : null,
       }
-      if (concurrency !== savedConcurrency) {
+      if (!customConcurrency && ownConcurrency) payload.max_concurrency = null
+      if (
+        customConcurrency &&
+        (!ownConcurrency || concurrency !== savedConcurrency)
+      ) {
         const parsed = Number(concurrency.trim())
         if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 64) {
           throw new Error('同时请求数上限必须为 1 到 64 的整数')
         }
         payload.max_concurrency = parsed
+      }
+      if (!customSessions && ownSessions) payload.max_sessions = null
+      if (customSessions && (!ownSessions || sessions !== savedSessions)) {
+        const parsed = Number(sessions.trim())
+        if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 256) {
+          throw new Error('会话位必须为 1 到 256 的整数')
+        }
+        payload.max_sessions = parsed
       }
       if (weight.trim() === '') {
         if (environment.weight != null && environment.weight !== 10) {
@@ -838,7 +876,8 @@ export function GeminiBasicPrefs({
           </div>
           <div className='space-y-1.5'>
             <Label htmlFor={`gemini-pref-conc-${environment.id}`}>
-              同时请求数上限（1–64）
+              同时请求数上限（1–64）·{' '}
+              {customConcurrency ? '已自定义' : '跟随默认'}
             </Label>
             <Input
               id={`gemini-pref-conc-${environment.id}`}
@@ -848,15 +887,45 @@ export function GeminiBasicPrefs({
               step={1}
               placeholder={savedConcurrency ? '请输入 1–64' : '使用池默认值'}
               value={concurrency}
-              disabled={busy || save.isPending}
+              disabled={busy || save.isPending || !customConcurrency}
               onChange={(e) => setConcurrency(e.target.value)}
             />
+            <Button
+              size='sm'
+              variant='outline'
+              disabled={busy || save.isPending}
+              onClick={() => setCustomConcurrency(!customConcurrency)}
+            >
+              {customConcurrency ? '恢复跟随并发默认值' : '自定义并发'}
+            </Button>
             {effectiveConcurrency != null &&
             effectiveConcurrency !== environment.max_concurrency ? (
               <p className='text-[11px] text-muted-foreground'>
                 当前生效上限：{effectiveConcurrency}
               </p>
             ) : null}
+          </div>
+          <div className='space-y-1.5'>
+            <Label htmlFor={`gemini-pref-sessions-${environment.id}`}>
+              会话位（1–256）· {customSessions ? '已自定义' : '跟随默认'}
+            </Label>
+            <Input
+              id={`gemini-pref-sessions-${environment.id}`}
+              type='number'
+              min={1}
+              max={256}
+              value={sessions}
+              disabled={busy || save.isPending || !customSessions}
+              onChange={(event) => setSessions(event.target.value)}
+            />
+            <Button
+              size='sm'
+              variant='outline'
+              disabled={busy || save.isPending}
+              onClick={() => setCustomSessions(!customSessions)}
+            >
+              {customSessions ? '恢复跟随会话默认值' : '自定义会话位'}
+            </Button>
           </div>
           <div className='space-y-1.5'>
             <Label htmlFor={`gemini-pref-weight-${environment.id}`}>
@@ -942,7 +1011,7 @@ export function GeminiBasicPrefs({
           </div>
           <Link
             to='/pools'
-            className='text-primary underline underline-offset-4'
+            className='m-tap text-primary underline underline-offset-4'
           >
             管理分组池 →
           </Link>
@@ -976,6 +1045,7 @@ function EnvironmentData({
   const [subDialogOpen, setSubDialogOpen] = useState(false)
   const envVm = useMemo(() => geminiSlot(environment), [environment])
   const subExpiry = resolveSubscriptionExpiry(envVm, now)
+  const lastTest = geminiLastTest(environment)
   return (
     <dl className='grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-3'>
       <div>
@@ -985,66 +1055,56 @@ function EnvironmentData({
       <div>
         <dt className='text-muted-foreground'>绑定代理</dt>
         <dd>
-          {proxy ? geminiProxyOptionLabel(proxy) : environment.proxy_id}
-          {environment.proxy_ready === false ? ' · 不可用' : null}
+          {proxy
+            ? geminiProxyOptionLabel(proxy)
+            : (environment.proxy_id ?? '未绑定')}
+          {environment.proxy_id && environment.proxy_ready === false
+            ? ' · 不可用'
+            : null}
         </dd>
       </div>
       <div>
-        <dt className='text-muted-foreground'>最近连通与推理</dt>
+        <dt className='text-muted-foreground'>最近测试模型</dt>
         <dd>{geminiInferenceLabel(environment)}</dd>
-        {environment.last_inference ? (
+        {lastTest ? (
           <dd className='text-xs [overflow-wrap:anywhere] text-muted-foreground'>
-            {environment.last_inference.model} ·{' '}
-            {localTime(
-              environment.last_inference.finished_at ||
-                environment.last_inference.started_at
-            )}
-            {environment.last_inference.state === 'failed'
+            {lastTest.model} ·{' '}
+            {localTime(lastTest.finished_at || lastTest.started_at)}
+            {lastTest.state === 'failed'
               ? ` · ${geminiInferenceErrorLabel(
-                  environment.last_inference.error_code,
-                  environment.last_inference.upstream_reason
+                  lastTest.error_code,
+                  lastTest.upstream_reason
                 )}`
               : ''}
           </dd>
         ) : null}
-        {environment.last_inference?.state === 'failed' &&
-        environment.last_inference.error_detail ? (
+        {lastTest?.state === 'failed' && lastTest.error_detail ? (
           <dd className='mt-1 rounded border border-destructive/20 bg-destructive/5 px-2 py-1 font-mono text-xs [overflow-wrap:anywhere] text-foreground/90'>
-            {environment.last_inference.upstream_reason
-              ? `${environment.last_inference.upstream_reason}: `
-              : ''}
-            {environment.last_inference.error_detail}
+            {lastTest.upstream_reason ? `${lastTest.upstream_reason}: ` : ''}
+            {lastTest.error_detail}
           </dd>
         ) : null}
-        {environment.last_inference?.state === 'failed' &&
+        {lastTest?.state === 'failed' &&
         geminiInferenceErrorAction(
-          environment.last_inference.error_code,
-          environment.last_inference.upstream_reason
+          lastTest.error_code,
+          lastTest.upstream_reason
         ) ? (
           <dd className='mt-0.5 text-xs text-muted-foreground'>
             {geminiInferenceErrorAction(
-              environment.last_inference.error_code,
-              environment.last_inference.upstream_reason
+              lastTest.error_code,
+              lastTest.upstream_reason
             )}
           </dd>
         ) : null}
-        {environment.last_inference?.state === 'failed' &&
-        (safeGoogleAppealUrl(
-          environment.last_inference.appeal_url ??
-            environment.last_inference.validation_url
-        ) ||
-          safeGoogleValidationUrl(
-            environment.last_inference.validation_url
-          )) ? (
+        {lastTest?.state === 'failed' &&
+        (safeGoogleAppealUrl(lastTest.appeal_url ?? lastTest.validation_url) ||
+          safeGoogleValidationUrl(lastTest.validation_url)) ? (
           <dd className='mt-1'>
             {(() => {
               const appeal = safeGoogleAppealUrl(
-                environment.last_inference.appeal_url ??
-                  environment.last_inference.validation_url
+                lastTest.appeal_url ?? lastTest.validation_url
               )
-              const verify = safeGoogleValidationUrl(
-                environment.last_inference.validation_url
-              )
+              const verify = safeGoogleValidationUrl(lastTest.validation_url)
               const href = appeal || verify
               if (!href) return null
               return (
@@ -1170,8 +1230,8 @@ function EnvironmentData({
       ) : null}
       {(() => {
         const notice = geminiEligibilityNotice(
-          account,
-          environment.last_inference
+          environment.account_health,
+          account?.validation_url
         )
         const fallbackAppealUrl = !notice
           ? safeGoogleAppealUrl(
@@ -1482,7 +1542,9 @@ function GeminiDetails({
       <TabsList aria-label='Gemini 环境详情'>
         <TabsTrigger value='account'>账号</TabsTrigger>
         <TabsTrigger value='proxy'>代理</TabsTrigger>
-        <TabsTrigger value='test'>测试</TabsTrigger>
+        {environment.auth_method !== 'api_key' ? (
+          <TabsTrigger value='test'>测试</TabsTrigger>
+        ) : null}
       </TabsList>
       {/* Keep the terminal and the active test attached when inspecting another tab. */}
       <TabsContent
@@ -2064,29 +2126,6 @@ export function GeminiReauthPanel({
   )
 }
 
-type OAuthImportAccount = Extract<
-  ParsedGeminiImportResult['accounts'][number],
-  { kind: 'oauth' }
->
-
-type OAuthImportResult = Omit<ParsedGeminiImportResult, 'accounts'> & {
-  accounts: OAuthImportAccount[]
-}
-
-function extractOAuthImportResult(
-  result: ParsedGeminiImportResult
-): OAuthImportResult {
-  const accounts = result.accounts.filter(
-    (item): item is OAuthImportAccount => item.kind === 'oauth'
-  )
-  if (!accounts.length) {
-    throw new Error(
-      '未解析到有效的 OAuth 账号 JSON 或 Refresh Token（1//...）。'
-    )
-  }
-  return { ...result, accounts }
-}
-
 export function GeminiEnvironments({
   environmentId,
   initialTab,
@@ -2132,9 +2171,8 @@ export function GeminiEnvironments({
   const [authMethod, setAuthMethod] = useState<'oauth' | 'oauth_file'>('oauth')
   const [accountFile, setAccountFile] = useState<File | null>(null)
   const [accountText, setAccountText] = useState('')
-  const [accountImport, setAccountImport] = useState<OAuthImportResult | null>(
-    null
-  )
+  const [accountImport, setAccountImport] =
+    useState<ParsedGeminiImportResult | null>(null)
   const [accountImportIndex, setAccountImportIndex] = useState(0)
   const [batchImport, setBatchImport] = useState(false)
   const [batchImportSummary, setBatchImportSummary] = useState<string | null>(
@@ -2251,7 +2289,7 @@ export function GeminiEnvironments({
     void readGeminiAccountImportFile(file)
       .then((parsed) => {
         if (accountParseSeq.current !== seq) return
-        setAccountImport(extractOAuthImportResult(parsed))
+        setAccountImport(parsed)
         setAccountImportIndex(0)
         setAccountImportParsedAt(Date.now())
       })
@@ -2275,9 +2313,7 @@ export function GeminiEnvironments({
     setAccountImportParsedAt(0)
     if (!rawText.trim()) return
     try {
-      const parsed = extractOAuthImportResult(
-        parseGeminiAccountImportText(rawText)
-      )
+      const parsed = parseGeminiAccountImportText(rawText)
       setAccountImport(parsed)
       setAccountImportIndex(0)
       setAccountImportParsedAt(Date.now())
@@ -2346,7 +2382,7 @@ export function GeminiEnvironments({
             : accountText.trim()
               ? parseGeminiAccountImportText(accountText)
               : null
-          parsedResult = rawParsed ? extractOAuthImportResult(rawParsed) : null
+          parsedResult = rawParsed
         }
         if (batchImport && parsedResult && parsedResult.accounts.length > 1) {
           const created: GeminiEnvironment[] = []
@@ -2519,12 +2555,11 @@ export function GeminiEnvironments({
             无需 CRAGGemini 宿主也可直接使用官方 Google AI Plan
             独立接入点与独立账号，请前往{' '}
             <Link
-              to='/settings'
-              search={{ tab: 'gemini-config' }}
-              hash='gemini-google-ai-plan'
+              to='/settings/$tab'
+              params={{ tab: 'google-forward' }}
               className='text-primary underline'
             >
-              设置 → Gemini → 官方转发链路
+              设置 › Google › 官方转发
             </Link>
             。
           </p>
@@ -2697,8 +2732,9 @@ export function GeminiEnvironments({
               探测额度 (agy /usage)
             </Button>
           ) : null}
-          {environment.auth_state === 'authorized' ||
-          environment.auth_state === 'reauth_required' ? (
+          {environment.auth_method !== 'api_key' &&
+          (environment.auth_state === 'authorized' ||
+            environment.auth_state === 'reauth_required') ? (
             <Button
               type='button'
               size='sm'
@@ -2781,7 +2817,8 @@ export function GeminiEnvironments({
               </Button>
             </>
           ) : null}
-          {environment.auth_state === 'disabled' ? (
+          {environment.auth_method !== 'api_key' &&
+          environment.auth_state === 'disabled' ? (
             <Button
               type='button'
               size='sm'
@@ -2987,7 +3024,7 @@ export function GeminiEnvironments({
                   <dd>
                     {boundProxy
                       ? geminiProxyOptionLabel(boundProxy)
-                      : environment.proxy_id}
+                      : (environment.proxy_id ?? '未绑定')}
                   </dd>
                 </div>
               </dl>
@@ -3064,7 +3101,7 @@ export function GeminiEnvironments({
             >
               <div className='flex flex-wrap items-center justify-between gap-2'>
                 <div className='flex items-center gap-2'>
-                  <span className='inline-flex size-5 items-center justify-center rounded-full bg-primary/12 text-xs font-semibold text-primary tabular-nums'>
+                  <span className='inline-flex size-5 items-center justify-center rounded-full bg-primary/12 text-xs font-semibold text-primary tabular-nums max-md:text-foreground'>
                     2
                   </span>
                   <h3 className='text-sm font-semibold'>授权与导入账号</h3>
@@ -3316,6 +3353,9 @@ export function GeminiEnvironments({
                             : ''}
                           {accountImport.skippedNonGemini > 0
                             ? `（已忽略 ${accountImport.skippedNonGemini} 个非 Gemini/Antigravity 账号）`
+                            : ''}
+                          {accountImport.skippedApiKey > 0
+                            ? `（已跳过 ${accountImport.skippedApiKey} 个 API Key 账号，请改用 API 渠道）`
                             : ''}
                         </p>
                         {!selectedImportAccount.hasRefreshToken &&

@@ -6,7 +6,7 @@ use super::billing::{
     apply_cost_fields, apply_lifetime_usage, index_billing_accounts, index_lifetime_accounts,
     lookup_billing,
 };
-use super::js::{Obj, at, num, number_or0, or_null, path, string, truthy};
+use super::js::{Obj, at, num, number_or0, or_null, string, truthy};
 use super::quota::quota_from_account;
 use super::summary::normalize_owner;
 use super::view::{DetailExtras, ListInputs, enrich_vm_with, find_account};
@@ -152,14 +152,14 @@ pub fn detail_billing_scope(
             ));
         }
     }
-    // `lookupBilling(indexBillingAccounts(billing), acc || summary)`, as `build_vm_detail`.
+    // Legacy VM-keyed snapshots lack the Codex organization carried by the list summary.
     let has_cost = inputs
         .billing
         .as_ref()
         .filter(|b| truthy(Some(b)))
         .is_some_and(|b| {
             let idx = index_billing_accounts(b);
-            lookup_billing(&idx, acc.as_ref().unwrap_or(&summary)).is_some()
+            lookup_billing(&idx, &summary).is_some()
         });
     BillingScope {
         vm_id: summary.get("id").filter(|v| truthy(Some(v))).cloned(),
@@ -640,7 +640,7 @@ pub fn build_vm_detail(
     let billing = inputs.billing.as_ref().filter(|b| truthy(Some(b)));
     let cost = billing.and_then(|b| {
         let idx = index_billing_accounts(b);
-        lookup_billing(&idx, acc.as_ref().unwrap_or(&summary)).cloned()
+        lookup_billing(&idx, &summary).cloned()
     });
     let covered = billing.and_then(|b| b.get("log_coverage_start")).cloned();
     if let Value::Object(m) = &mut summary {
@@ -853,8 +853,4 @@ fn runtime_window(inputs: &ListInputs, account_id: Option<&Value>) -> Value {
 /// `path.split('/').pop()` → the raw `:id` segment.
 pub fn last_segment(p: &str) -> &str {
     p.rsplit('/').next().unwrap_or("")
-}
-
-pub fn nonempty_path(v: Option<&Value>, keys: &[&str]) -> Option<Value> {
-    path(v, keys).filter(|x| truthy(Some(x))).cloned()
 }

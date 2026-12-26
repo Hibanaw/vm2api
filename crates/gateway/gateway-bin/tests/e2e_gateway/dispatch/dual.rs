@@ -7,8 +7,12 @@ use serde_json::Value;
 struct Sample {
     node: String,
     outcome: i64,
+    retired: u64,
     claim_us: u64,
     wait_us: u64,
+    blocked: u64,
+    unrelated: u64,
+    deferred: u64,
     batch: u64,
     release_us: u64,
     lag_us: u64,
@@ -28,7 +32,11 @@ impl Visit for Sample {
     fn record_u64(&mut self, f: &Field, value: u64) {
         match f.name() {
             "wait_us" => self.wait_us = value,
+            "blocked" => self.blocked = value,
+            "unrelated" => self.unrelated = value,
+            "deferred" => self.deferred = value,
             "claim_us" => self.claim_us = value,
+            "retired" => self.retired = value,
             "release_us" => self.release_us = value,
             "batch" => self.batch = value,
             "lag_us" => self.lag_us = value,
@@ -41,22 +49,37 @@ impl Visit for Sample {
 struct Attempts {
     authorized: String,
     wins: u64,
+    retired: u64,
     grant: u64,
     misses: u64,
     suppressed: u64,
     busy: u64,
     wakes: u64,
     sleep: u64,
+    first_wait: u64,
+    multi_wait: u64,
+    deferred: u64,
+    unrelated: u64,
+    after_wake_busy: u64,
+    last_signal: String,
+    last_notice_age: Option<u64>,
+    refreshed: u64,
+    redirects: u64,
 }
 
 #[derive(Default)]
 struct Counters {
     count: AtomicUsize,
+    suppressed: AtomicUsize,
+    full: AtomicUsize,
     // acquire_with_deadline is awaited inline by the measured HTTP/1 request.
     // Match the two markers on the same task, even across worker migrations.
     active: Mutex<HashMap<tokio::task::Id, Attempts>>,
     finished: Mutex<HashMap<String, Attempts>>,
     releases: Mutex<Vec<[u64; 3]>>,
+    // Only the two test endpoints publish here. Relays may reuse a previous
+    // notification, so this is the latest local notice age, not network RTT.
+    notices: Mutex<HashMap<String, Instant>>,
 }
 
 struct Claims(Arc<Counters>);
@@ -65,6 +88,11 @@ impl<S: Subscriber> Layer<S> for Claims {
     fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
         let target = event.metadata().target();
         let mut s = Sample::default();
+        if target == "gateway_execution::notice" {
+            event.record(&mut s);
+            self.0.notices.lock().insert(s.node, Instant::now());
+            return;
+        }
         if target == "gateway_execution::release" {
             event.record(&mut s);
             self.0
@@ -75,6 +103,9 @@ impl<S: Subscriber> Layer<S> for Claims {
         }
         let id = tokio::task::id();
         match target {
+            "gateway_execution::full" => {
+                self.0.full.fetch_add(1, Ordering::SeqCst);
+            }
             "gateway_dispatch::scheduler_start" => {
                 self.0.active.lock().insert(id, Attempts::default());
             }
@@ -94,14 +125,17 @@ impl<S: Subscriber> Layer<S> for Claims {
                     if s.outcome == 1 {
                         a.authorized = s.node;
                         a.wins += 1;
+                        a.retired += s.retired;
                         a.grant += s.claim_us;
                     } else {
                         a.misses += 1;
+                        a.after_wake_busy += u64::from(a.wakes > 0);
                         a.busy += s.claim_us;
                     }
                 }
             }
             "gateway_execution::suppressed" => {
+                self.0.suppressed.fetch_add(1, Ordering::SeqCst);
                 if let Some(a) = self.0.active.lock().get_mut(&id) {
                     a.suppressed += 1;
                 }
@@ -109,8 +143,29 @@ impl<S: Subscriber> Layer<S> for Claims {
             "gateway_execution::wake" => {
                 event.record(&mut s);
                 if let Some(a) = self.0.active.lock().get_mut(&id) {
+                    if a.wakes == 0 {
+                        a.first_wait = s.wait_us;
+                    }
+                    if s.blocked > 1 {
+                        a.multi_wait += s.wait_us;
+                    }
+                    a.unrelated += s.unrelated;
+                    a.deferred += s.deferred;
+                    a.refreshed += u64::from(s.node.is_empty());
+                    a.last_notice_age = self
+                        .0
+                        .notices
+                        .lock()
+                        .get(&s.node)
+                        .map(|at| at.elapsed().as_micros() as u64);
+                    a.last_signal = s.node;
                     a.wakes += 1;
                     a.sleep += s.wait_us;
+                }
+            }
+            "gateway_execution::redirect" => {
+                if let Some(a) = self.0.active.lock().get_mut(&id) {
+                    a.redirects += 1;
                 }
             }
             _ => {}
@@ -133,12 +188,15 @@ pub(in super::super) fn instrument(app: Router, engine: Arc<SchedulerEngine>) ->
         .with(
             probe.clone().with_filter(
                 tracing_subscriber::filter::Targets::new()
+                    .with_target("gateway_risk::ban_reload", tracing::Level::DEBUG)
                     .with_target("gateway_dispatch", tracing::Level::DEBUG),
             ),
         )
         .init();
     let timeline = claims.clone();
     let releases = claims.clone();
+    let full = claims.clone();
+    let probes = claims.clone();
     let timing = middleware::from_fn(move |req: Request<Body>, next: Next| {
         let start = Instant::now();
         let probe = probe.clone();
@@ -154,6 +212,14 @@ pub(in super::super) fn instrument(app: Router, engine: Arc<SchedulerEngine>) ->
             {
                 let m = &t.marks;
                 let a = counters.finished.lock().remove(id).expect("acquire timing");
+                let mut timing_queue = json!({
+                    "first_wait": a.first_wait, "repeat_wait": a.sleep - a.first_wait,
+                    "multi_wait": a.multi_wait, "after_wake_busy": a.after_wake_busy,
+                    "unrelated": a.unrelated, "deferred": a.deferred,
+                    "notice_age": a.last_notice_age, "refresh": a.refreshed,
+                    "other_grant": !a.last_signal.is_empty() && a.last_signal != a.authorized,
+                    "redirects":a.redirects, "retired":a.retired,
+                });
                 let mut times = json!({
                     "ingress_id": id,
                     "lease_id": t.matched.as_ref().expect("missing lease").1,
@@ -176,14 +242,39 @@ pub(in super::super) fn instrument(app: Router, engine: Arc<SchedulerEngine>) ->
                     "bridge":us(m["context_start"],m["conc_end"]),
                     "context":us(m["unified"],m["context_start"]),
                 });
+                times
+                    .as_object_mut()
+                    .unwrap()
+                    .append(timing_queue.as_object_mut().unwrap());
                 if m.contains_key("risk_start") {
+                    assert_eq!(m.contains_key("risk_ban_miss"), t.ban_reload.is_some());
+                    let lookup = m.get("risk_lookup").copied().unwrap_or(m["risk_refusal"]);
+                    let publish = m.get("risk_publish").copied().unwrap_or(lookup);
                     let gates = json!({
+                        "identity_cache":us(lookup,m["risk_identity"]),
+                        "identity_store":us(publish,lookup),
+                        "identity_finish":us(m["risk_refusal"],publish),
+                        "ban_miss":m.contains_key("risk_ban_miss"),
+                        "ban_reload":t.ban_reload == Some(true),
+                        "config_us":m.get("risk_config_ready").map(|at| us(*at,m["risk_refusal"])),
+                        "snapshot_scan":m.contains_key("risk_snapshot_scan"),
+                        "identity_cpu":t.worker_us("risk_identity","risk_refusal"),
+                        "refusal_cpu":t.worker_us("risk_refusal","risk_hard"),
+                        "refusal_native":us(m["risk_snapshot"],m["risk_refusal"]),
+                        "refusal_snapshot":us(m["risk_chunks"],m["risk_snapshot"]),
+                        "refusal_chunks":us(m["risk_replay"],m["risk_chunks"]),
+                        "refusal_replay":us(m["risk_hard"],m["risk_replay"]),
                         "gate_setup":us(m["risk_start"],m["parsed"]),
                         "gate_policy":us(m["risk_identity"],m["risk_start"]),
                         "gate_identity":us(m["risk_refusal"],m["risk_identity"]),
                         "gate_refusal":us(m["risk_hard"],m["risk_refusal"]),
                         "gate_hard":us(m["risk_review"],m["risk_hard"]),
-                        "gate_review":us(m["gated"],m["risk_review"]),
+                        // The review runs after the synchronous admission checks
+                        // marked by `gated`, not inside them.
+                        "gate_review":us(
+                            m.get("gate_done").copied().unwrap_or(m["risk_review"]),
+                            m["risk_review"],
+                        ),
                     });
                     times
                         .as_object_mut()
@@ -224,6 +315,17 @@ pub(in super::super) fn instrument(app: Router, engine: Arc<SchedulerEngine>) ->
         .route(
             "/test-active",
             axum::routing::get(move || async move { engine.health().active_leases.to_string() }),
+        )
+        .route(
+            "/test-full",
+            axum::routing::get(move || async move { full.full.load(Ordering::SeqCst).to_string() }),
+        )
+        .route(
+            "/test-probes",
+            axum::routing::get(move || async move {
+                (probes.count.load(Ordering::SeqCst) + probes.suppressed.load(Ordering::SeqCst))
+                    .to_string()
+            }),
         )
         .route(
             "/test-claims",
@@ -539,6 +641,8 @@ async fn two_gateways() {
             println!(
                 "DISPATCH {}",
                 json!({"mode":mode,"balanced":balanced,"interval_ms":interval,"pids":[a.id(),b.id()],
+                "live":matches!(env::var("KIN_EXECUTION_MATCH").as_deref(),Ok("live"|"flex"|"last"|"queue")),
+                "match_mode":env::var("KIN_EXECUTION_MATCH").unwrap_or_else(|_| "off".to_string()),
                 "rows":rows,"drain":drain,"billing":billing(&pg).await,"releases":releases,
                 "holds":holds,"missing":missing})
             );
@@ -586,6 +690,279 @@ async fn held_streams() {
 #[ignore = "requires isolated PG and state Redis"]
 async fn repeated_caller_id() {
     held_case("shared", true).await;
+}
+
+// Keep both primary streams open. The third request must be dispatched
+// on the secondary before there is a release, timeout or retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "isolated PG and state Redis, KIN_EXECUTION_MATCH=live"]
+async fn live_overflow_before_eof() {
+    overflow_before_eof(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "isolated PG and state Redis, KIN_EXECUTION_MATCH=off, last or queue"]
+async fn last_grant_before_eof() {
+    overflow_before_eof(false).await;
+}
+
+async fn overflow_before_eof(peer_notice: bool) {
+    let last = matches!(
+        env::var("KIN_EXECUTION_MATCH").as_deref(),
+        Ok("last" | "queue")
+    );
+    let pg = TestPg::open("live").await.unwrap();
+    let (release, gate) = tokio::sync::watch::channel(false);
+    let (sent, mut paths) = tokio::sync::mpsc::channel(3);
+    let app = Router::new().route(
+        "/{*endpoint}",
+        post(move |uri: axum::http::Uri| {
+            sent.try_send(uri.path().to_owned()).unwrap();
+            let rx = gate.clone();
+            async move {
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    gated_sse_body(rx),
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    seed_e2e_pg(
+        &pg.pool,
+        KEY,
+        &format!("http://{}", listener.local_addr().unwrap()),
+    )
+    .await;
+    let up = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    endpoints(&pg).await;
+    let dirs = [TempDir::new("live-a"), TempDir::new("live-b")];
+    let ((mut a, x), (mut b, y)) = tokio::join!(
+        launch_with(&pg, &dirs[0], Some("shared")),
+        launch_with(&pg, &dirs[1], Some("shared"))
+    );
+    assert_ne!(a.id(), b.id());
+    let urls = [x, y];
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut held = Vec::new();
+    for (i, ep) in [1, 1, 2].into_iter().enumerate() {
+        if peer_notice && i == 2 {
+            // Isolate routing after delivery from pubsub network latency.
+            timeout(Duration::from_secs(2), async {
+                while metric(&http, &urls[0], "/test-full").await == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("peer's full notice");
+        }
+        // For the reply-only case, B wins the last slot while A is still
+        // serving. Send the third request to B without a notification barrier.
+        let gateway = if peer_notice { i % 2 } else { i.min(1) };
+        let response = request(&http, &urls[gateway], &format!("live-{i}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let row: Value =
+            serde_json::from_slice(response.headers()["x-test-times"].as_bytes()).unwrap();
+        assert_eq!(row["wins"], 1);
+        assert_eq!(row["redirects"], u64::from((peer_notice || last) && i == 2));
+        assert_eq!(row["retired"], u64::from(last && i == 1));
+        assert_eq!(row["misses"], u64::from(!peer_notice && !last && i == 2));
+        if !peer_notice {
+            assert_eq!(row["suppressed"], u64::from(last && i == 2));
+            eprintln!(
+                "gateway={gateway} ep={ep} wins={} busy={} retired={} suppressed={} wakes={}",
+                row["wins"], row["misses"], row["retired"], row["suppressed"], row["wakes"]
+            );
+        }
+        assert_eq!(row["wakes"], 0);
+        assert_eq!(row["matched"], format!("api_endpoint:ep{ep}"));
+        assert_eq!(paths.try_recv().unwrap(), format!("/ep{ep}/v1/messages"));
+        held.push(response);
+    }
+    let primary = usize::from(!peer_notice);
+    assert_eq!(metric(&http, &urls[primary], "/test-active").await, 2);
+    assert_eq!(metric(&http, &urls[1 - primary], "/test-active").await, 1);
+    release.send_replace(true);
+    for response in held {
+        assert!(response.text().await.unwrap().contains("message_stop"));
+    }
+    reconcile(&pg, 3, None).await;
+    check_drained(&pg, &http, &urls).await;
+    a.kill().await.unwrap();
+    b.kill().await.unwrap();
+    up.abort();
+    pg.cleanup().await;
+}
+
+// Every unit of both endpoints is taken by a stream that ends only on command.
+// Two gateways then queue for them: nothing is dispatched while the board is
+// full, each release serves the oldest waiter wherever it was admitted, and a
+// client that leaves the line neither keeps its place nor its reservation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "isolated PG and state Redis, KIN_EXECUTION_MATCH=queue"]
+async fn saturated_board_serves_one_line_across_gateways() {
+    let pg = TestPg::open("full").await.unwrap();
+    let gates: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>> = Default::default();
+    let (sent, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+    let open = gates.clone();
+    let app = Router::new().route(
+        "/{*endpoint}",
+        post(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+            let body = String::from_utf8_lossy(&body);
+            let at = body.find("full-").expect("request label");
+            let id = body[at..at + 6].to_owned();
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            assert!(
+                open.lock().insert(id.clone(), tx).is_none(),
+                "{id} dispatched twice"
+            );
+            sent.send((id, uri.path()[1..4].to_owned())).unwrap();
+            async move {
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    gated_sse_body(rx),
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    seed_e2e_pg(
+        &pg.pool,
+        KEY,
+        &format!("http://{}", listener.local_addr().unwrap()),
+    )
+    .await;
+    let up = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    endpoints(&pg).await;
+    let dirs = [TempDir::new("full-a"), TempDir::new("full-b")];
+    let ((mut a, x), (mut b, y)) = tokio::join!(
+        launch_with(&pg, &dirs[0], Some("shared")),
+        launch_with(&pg, &dirs[1], Some("shared"))
+    );
+    let urls = [x, y];
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let start = |i: usize| {
+        let req = request(&http, &urls[i % 2], &format!("full-{i}"));
+        tokio::spawn(async move {
+            let r = req.send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            let times: Value =
+                serde_json::from_slice(r.headers()["x-test-times"].as_bytes()).unwrap();
+            assert!(r.text().await.unwrap().contains("message_stop"));
+            times
+        })
+    };
+    let mut redis = redis::Client::open(env::var("VM2API_TEST_REDIS_STATE_URL").unwrap())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let line = |ep: usize| format!("{}:{{execution}}:v1:queue:n:api_endpoint:ep{ep}", pg.schema);
+    let mut work = Vec::new();
+    let mut place = HashMap::new();
+    for i in 0..4 {
+        work.push(start(i));
+        let (id, ep) = timeout(Duration::from_secs(5), arrivals.recv())
+            .await
+            .expect("a free alternative was not used")
+            .unwrap();
+        assert_eq!(id, format!("full-{i}"));
+        place.insert(i, ep);
+    }
+    for ep in ["ep1", "ep2"] {
+        assert_eq!(place.values().filter(|p| *p == ep).count(), 2);
+    }
+    // One at a time, so the order in the line is known: A, B, A, B.
+    for i in 4..8 {
+        work.push(start(i));
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let mut n = [0; 2];
+                for (ep, n) in n.iter_mut().enumerate() {
+                    *n = redis::cmd("ZCARD")
+                        .arg(line(ep + 1))
+                        .query_async::<usize>(&mut redis)
+                        .await
+                        .unwrap();
+                }
+                if n == [i - 3; 2] {
+                    return;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("waiter must join both lines");
+    }
+    sleep(Duration::from_millis(1_200)).await;
+    assert!(arrivals.try_recv().is_err(), "dispatched on a full board");
+    let claims = [
+        metric(&http, &urls[0], "/test-claims").await,
+        metric(&http, &urls[1], "/test-claims").await,
+    ];
+    // 5 leaves the line. Each release is on the gateway that did not admit the
+    // next waiter: 1 (B) serves 4 (A), 3 (B) serves 6 (A), 2 (A) serves 7 (B).
+    let gone = work.remove(5);
+    gone.abort();
+    let _ = gone.await;
+    timeout(Duration::from_secs(5), async {
+        while redis::cmd("ZCARD")
+            .arg(line(1))
+            .query_async::<usize>(&mut redis)
+            .await
+            .unwrap()
+            != 3
+        {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("cancelled waiter must leave the line");
+    for (ended, next) in [(1, 4), (3, 6), (2, 7)] {
+        let at = Instant::now();
+        gates.lock()[&format!("full-{ended}")].send_replace(true);
+        let (id, ep) = timeout(Duration::from_secs(3), arrivals.recv())
+            .await
+            .expect("no wake after a remote release")
+            .unwrap();
+        eprintln!("release {ended} -> {id} on {ep} in {:?}", at.elapsed());
+        assert_eq!(id, format!("full-{next}"));
+        assert_eq!(ep, place[&ended], "matched the released unit");
+        place.insert(next, ep);
+        assert!(arrivals.try_recv().is_err(), "one release, one grant");
+    }
+    let after = [
+        metric(&http, &urls[0], "/test-claims").await,
+        metric(&http, &urls[1], "/test-claims").await,
+    ];
+    assert_eq!(
+        [after[0] - claims[0], after[1] - claims[1]],
+        [2, 1],
+        "only the waiter whose turn it was may ask the board"
+    );
+    for gate in gates.lock().values() {
+        gate.send_replace(true);
+    }
+    for (i, task) in work.into_iter().enumerate() {
+        let row = task.await.unwrap();
+        assert_eq!(row["wins"], 1);
+        assert_eq!(row["wakes"].as_u64().unwrap() > 0, i >= 4);
+    }
+    reconcile(&pg, 7, None).await;
+    check_drained(&pg, &http, &urls).await;
+    let left: Vec<String> = redis::cmd("KEYS")
+        .arg(format!("{}:*:queue:[nt]:*", pg.schema))
+        .query_async(&mut redis)
+        .await
+        .unwrap();
+    assert_eq!(left, Vec::<String>::new());
+    a.kill().await.unwrap();
+    b.kill().await.unwrap();
+    up.abort();
+    pg.cleanup().await;
 }
 
 async fn held_case(mode: &str, repeat: bool) {
@@ -649,7 +1026,7 @@ async fn held_case(mode: &str, repeat: bool) {
         checkpoint(dir, "state-down").await;
         let failed = start(0, "redis-down").await.unwrap();
         eprintln!("redis down status {}", failed.status());
-        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(failed.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         checkpoint(dir, "state-up").await;
     }
@@ -687,7 +1064,7 @@ async fn held_case(mode: &str, repeat: bool) {
     let third = start(0, if repeat { "hold-1" } else { "hold-3" });
     if shared {
         timeout(Duration::from_secs(3), async {
-            while metric(&http, &urls[0], "/test-claims").await < 2 {
+            while metric(&http, &urls[0], "/test-probes").await < 2 {
                 assert_eq!(hits.load(Ordering::SeqCst), 2, "reused an active lease");
                 sleep(Duration::from_millis(10)).await;
             }
@@ -704,10 +1081,16 @@ async fn held_case(mode: &str, repeat: bool) {
         assert_eq!(metric(&http, &urls[0], "/test-active").await, 1);
         sleep(Duration::from_millis(180)).await;
         assert_eq!(
-            metric(&http, &urls[0], "/test-claims").await,
+            metric(&http, &urls[0], "/test-probes").await,
             2,
             "polled while blocked"
         );
+        let claims = metric(&http, &urls[0], "/test-claims").await;
+        if env::var("KIN_EXECUTION_MATCH").as_deref() == Ok("live") {
+            assert!((1..=2).contains(&claims));
+        } else {
+            assert_eq!(claims, 2);
+        }
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert!(!third.is_finished());
     } else {
@@ -787,7 +1170,7 @@ async fn held_case(mode: &str, repeat: bool) {
         assert_eq!(removed, 1);
         let refused = start(1, "lost-epoch").await.unwrap();
         eprintln!("epoch loss status {}", refused.status());
-        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(hits.load(Ordering::SeqCst), 3);
         let began = Instant::now();
         timeout(Duration::from_secs(3), async {

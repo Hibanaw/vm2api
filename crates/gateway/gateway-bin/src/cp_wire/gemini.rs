@@ -6,12 +6,15 @@
 
 use crate::cp_wire::gemini_loopback::{InProcessGeminiLoopback, loopback_target};
 use crate::cp_wire::host::HostPlane;
+use crate::cp_wire::owner_change::owned_by_another;
 use crate::cp_wire::panel::ShopPgUsers;
 use crate::cp_wire::slots::{ResyncCallback, SlotPlane};
 use async_trait::async_trait;
 use gateway_store::GatewayStore;
 use scheduler_core::SchedulerEngine;
-use scheduler_proto::{LiveNodeSnapshot, NodeKey, UnrestRequest};
+use scheduler_proto::{
+    HealthCredentialReplacedRequest, HealthObserveRequest, LiveNodeSnapshot, NodeKey,
+};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -89,6 +92,103 @@ fn block_on_cp<T: Send>(f: impl std::future::Future<Output = T> + Send) -> Optio
 /// Proxy pool view for the Gemini panel over the shared `ProxyService`.
 pub struct ServiceProxyView {
     pub svc: Arc<vm2_panel::handlers::proxies::ProxyService>,
+    /// The view over the last pool copy: while the rows are unchanged
+    /// ([`vm2_panel::handlers::proxies::ProxyService::pool_copy`] answered the same copy), the
+    /// next load reuses its public views instead of building them again.
+    last_copy: parking_lot::Mutex<Option<Arc<PoolCopy>>>,
+}
+
+impl ServiceProxyView {
+    pub fn new(svc: Arc<vm2_panel::handlers::proxies::ProxyService>) -> Self {
+        Self {
+            svc,
+            last_copy: parking_lot::Mutex::new(None),
+        }
+    }
+}
+
+/// One inventory request's copy of the proxy pool (`createInventoryProxyLookup`): the raw rows and
+/// config are cloned under ONE pool lock; every public view, owner list and credential lookup is
+/// then answered from memory. The public views are built lazily, once per owner, off the lock.
+pub struct PoolCopy {
+    src: Arc<vm2_panel::handlers::proxies::PoolRowsCopy>,
+    by_id: HashMap<String, usize>,
+    public: OnceLock<Vec<Value>>,
+}
+
+impl PoolCopy {
+    fn new(src: Arc<vm2_panel::handlers::proxies::PoolRowsCopy>) -> Self {
+        let mut by_id = HashMap::with_capacity(src.rows.len());
+        for (i, r) in src.rows.iter().enumerate() {
+            let id = r
+                .get("id")
+                .map(vm2_slot::jscompat_local::json::JsValue::to_js_string)
+                .unwrap_or_default();
+            by_id.entry(id).or_insert(i);
+        }
+        Self {
+            src,
+            by_id,
+            public: OnceLock::new(),
+        }
+    }
+
+    fn row(&self, id: &str) -> Option<&vm2_slot::jscompat_local::json::JsObject> {
+        self.by_id.get(id).map(|&i| &self.src.rows[i])
+    }
+
+    fn public_rows(&self) -> &[Value] {
+        self.public.get_or_init(|| {
+            let facts = vm2_panel::handlers::proxy_view::SlotFacts {
+                vms: &[],
+                nodes: &[],
+            };
+            self.src
+                .rows
+                .iter()
+                .map(|r| {
+                    vm2_panel::handlers::proxy_view::public_proxy(r, &self.src.config, &facts, None)
+                })
+                .collect()
+        })
+    }
+}
+
+impl ProxyPoolView for PoolCopy {
+    fn proxies(&self, owner: Option<&str>) -> Vec<Value> {
+        let target = owner.map(str::to_owned);
+        self.public_rows()
+            .iter()
+            .filter(|p| owner_of_row(p) == target)
+            .cloned()
+            .collect()
+    }
+
+    fn with_auth(&self, id: &str) -> Option<Value> {
+        let row = self.row(id)?;
+        Some(to_serde_obj(&vm2_slot::exit_control::with_auth(row)))
+    }
+
+    fn bind_limit_gemini(&self) -> Option<f64> {
+        let v = self
+            .src
+            .config
+            .get("bind_limit_gemini")
+            .cloned()
+            .unwrap_or(vm2_slot::jscompat_local::json::JsValue::Null);
+        Some(vm2_slot::exit::clamp_bind_limit(
+            &v,
+            vm2_slot::proxy_pool::GEMINI_BIND_LIMIT_DEFAULT,
+        ))
+    }
+
+    fn label_of(&self, id: &str) -> Option<Option<String>> {
+        Some(self.row(id).and_then(|r| {
+            r.get("label")
+                .filter(|v| v.truthy())
+                .map(vm2_slot::jscompat_local::json::JsValue::to_js_string)
+        }))
+    }
 }
 
 pub type ServiceView = ServiceProxyView;
@@ -155,18 +255,17 @@ pub(crate) fn exit_ctl(
     if let Ok(g) = svc.ctl.try_lock() {
         return Some(g);
     }
-    match tokio::runtime::Handle::try_current() {
-        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| {
-                h.block_on(async {
-                    tokio::time::timeout(PROXY_VIEW_WAIT, svc.ctl.lock())
-                        .await
-                        .ok()
-                })
-            })
-        }
-        _ => None,
+    wait_for_controller(svc.ctl.lock())
+}
+
+fn wait_for_controller<T>(lock: impl std::future::Future<Output = T>) -> Option<T> {
+    let h = tokio::runtime::Handle::try_current().ok()?;
+    if h.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+        return None;
     }
+    tokio::task::block_in_place(|| {
+        h.block_on(async { tokio::time::timeout(PROXY_VIEW_WAIT, lock).await.ok() })
+    })
 }
 
 impl ServiceProxyView {
@@ -174,12 +273,14 @@ impl ServiceProxyView {
         exit_ctl(&self.svc)
     }
 
-    fn persist_if_changed(
-        &self,
-        ctl: &ExitCtlGuard<'_>,
-        before: &[vm2_slot::jscompat_local::json::JsObject],
-    ) {
-        if ctl.pool.rows() != before {
+    fn write(&self) -> Option<vm2_panel::handlers::proxies::PoolWrite<'_>> {
+        self.svc
+            .try_write_pool()
+            .or_else(|| wait_for_controller(self.svc.write_pool()))
+    }
+
+    fn persist_if_changed(&self, ctl: &vm2_panel::handlers::proxies::PoolWrite<'_>) {
+        if ctl.rows_changed() {
             let rows = ctl.pool.rows();
             let config = &ctl.pool.config;
             if let Some(Err(e)) = run_cp(self.svc.persistence.save(rows, config)) {
@@ -228,6 +329,24 @@ impl ProxyPoolView for ServiceProxyView {
         ))
     }
 
+    fn snapshot(
+        &self,
+        wait: Duration,
+    ) -> futures_util::future::BoxFuture<'_, Option<Arc<dyn ProxyPoolView>>> {
+        Box::pin(async move {
+            // One bounded pool read for the whole load (no `block_in_place`, no per-environment
+            // lock); a busy pool answers the previous copy. Every view is built off the lock.
+            let src = self.svc.pool_copy(wait).await;
+            let mut last = self.last_copy.lock();
+            if let Some(cur) = last.as_ref().filter(|c| Arc::ptr_eq(&c.src, &src)) {
+                return Some(cur.clone() as Arc<dyn ProxyPoolView>);
+            }
+            let copy = Arc::new(PoolCopy::new(src));
+            *last = Some(copy.clone());
+            Some(copy as Arc<dyn ProxyPoolView>)
+        })
+    }
+
     fn label_of(&self, id: &str) -> Option<Option<String>> {
         let ctl = self.ctl()?;
         let label = ctl.pool.pool.row(id).and_then(|r| {
@@ -266,12 +385,11 @@ impl ProxyPoolView for ServiceProxyView {
         let Some(spec_obj) = proxy_spec_obj(spec) else {
             return Some(json!({ "ok": false, "error": "invalid_proxy" }));
         };
-        let mut ctl = self.ctl()?;
-        let before = ctl.pool.rows().to_vec();
+        let mut ctl = self.write()?;
         let owner_v = owner.map(vm2_slot::jscompat_local::json::JsValue::from);
         let out = match ctl.pool.ensure_socks(&spec_obj, owner_v.as_ref(), label) {
             Ok((created, row)) => {
-                self.persist_if_changed(&ctl, &before);
+                self.persist_if_changed(&ctl);
                 let mut proxy = vm2_slot::exit_control::with_auth(&row);
                 if let Some(bound) = row.get("bound_vm_ids").cloned() {
                     proxy.set("bound_vm_ids", bound);
@@ -294,24 +412,22 @@ impl ProxyPoolView for ServiceProxyView {
         let Some(patch_obj) = to_js_obj(patch) else {
             return false;
         };
-        let Some(mut ctl) = self.ctl() else {
+        let Some(mut ctl) = self.write() else {
             return false;
         };
-        let before = ctl.pool.rows().to_vec();
         if ctl.pool.update(id, &patch_obj).is_err() {
             return false;
         }
-        self.persist_if_changed(&ctl, &before);
+        self.persist_if_changed(&ctl);
         true
     }
 
     fn remove(&self, id: &str) {
-        let Some(mut ctl) = self.ctl() else {
+        let Some(mut ctl) = self.write() else {
             return;
         };
-        let before = ctl.pool.rows().to_vec();
         if ctl.pool.remove(id).is_ok() {
-            self.persist_if_changed(&ctl, &before);
+            self.persist_if_changed(&ctl);
         }
     }
 }
@@ -324,6 +440,7 @@ pub struct PgOwners {
     pub store: vm2_store::Store,
     pub gateway_store: Arc<GatewayStore>,
     pub cache: Arc<parking_lot::RwLock<BTreeMap<String, String>>>,
+    pub changes: Arc<crate::cp_wire::owner_change::OwnerChanges>,
 }
 
 impl OwnersStore for PgOwners {
@@ -369,6 +486,21 @@ impl OwnersStore for PgOwners {
             }
         });
     }
+
+    fn change_owner(&self, env_id: &str, owner: Option<&str>) {
+        let prev = self.get_owner(env_id);
+        self.set_owner(env_id, owner);
+        let next = self.get_owner(env_id);
+        if prev != next {
+            self.changes.apply(&vm2_oauth::lifecycle::OwnerChanged {
+                slot_id: canonical_gemini_slot_id(env_id),
+                provider: "gemini".into(),
+                prev,
+                next,
+                actor: "admin".into(),
+            });
+        }
+    }
 }
 
 // ----------------------------------------------------------------------------- scheduler view
@@ -378,66 +510,6 @@ pub struct DispatchSchedulerView {
     pub engine: Arc<SchedulerEngine>,
     pub on_resync: ResyncCallback,
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
-}
-
-fn extract_verdict_lock_fields(
-    verdict: Option<&Value>,
-) -> (Option<String>, Option<String>, Option<String>, Option<u64>) {
-    let Some(v) = verdict else {
-        return (None, None, None, None);
-    };
-    let mut validation_url: Option<String> = None;
-    let mut appeal_url: Option<String> = None;
-    let mut detail: Option<String> = None;
-    let mut at_ms: Option<u64> = v
-        .get("observed_at_ms")
-        .and_then(Value::as_u64)
-        .filter(|t| *t > 0);
-
-    if let Some(findings) = v.get("findings").and_then(Value::as_array) {
-        for f in findings {
-            if let Some(u) = f
-                .get("action_url")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if validation_url.is_none() && u.starts_with("https://accounts.google.com/") {
-                    validation_url = Some(u.to_owned());
-                } else if appeal_url.is_none()
-                    && (u.starts_with("https://support.google.com/")
-                        || u.starts_with("https://forms.gle/"))
-                {
-                    appeal_url = Some(u.to_owned());
-                }
-            }
-            if detail.is_none()
-                && let Some(msg) = f
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                detail = Some(msg.to_owned());
-            }
-            if let Some(since) = f.get("since").and_then(Value::as_u64).filter(|t| *t > 0) {
-                at_ms = Some(at_ms.map_or(since, |cur| cur.max(since)));
-            }
-            if let Some(evidence) = f.get("evidence").and_then(Value::as_array) {
-                for ev in evidence {
-                    if let Some(ts) = ev
-                        .get("observed_at_ms")
-                        .and_then(Value::as_u64)
-                        .filter(|t| *t > 0)
-                    {
-                        at_ms = Some(at_ms.map_or(ts, |cur| cur.max(ts)));
-                    }
-                }
-            }
-        }
-    }
-
-    (validation_url, appeal_url, detail, at_ms)
 }
 
 /// `environmentRestriction(envId, now)` over the live `SchedulerEngine` node snapshot.
@@ -492,6 +564,9 @@ pub fn environment_restriction_of(node: Option<&LiveNodeSnapshot>, now: u64) -> 
         "in_flight": n.in_flight,
         "max_concurrency": n.max_concurrency,
         "effective_max_concurrency": n.effective_max_concurrency,
+        "sticky_overflow": n.sticky_overflow,
+        "sticky_overflow_usable": n.sticky_overflow_usable,
+        "sticky_overflow_limit": n.sticky_overflow_limit,
         "active_sessions": n.active_sessions,
         "max_sessions": n.max_sessions,
         "session_queue_depth": n.session_queue_depth,
@@ -503,123 +578,13 @@ pub fn environment_restriction_of(node: Option<&LiveNodeSnapshot>, now: u64) -> 
         "health_mode": n.health_mode.map(|m| serde_json::to_value(m).unwrap_or(Value::Null)),
         "source": "rust-live",
     });
-    let unsched_reason_str = s(&n.permanent_reason).or_else(|| s(&n.unschedulable_reason));
-    let is_dataplane_credential_lock = n.permanent_unschedulable
-        || (!n.schedulable
-            && unsched_reason_str.as_deref().is_some_and(|r| {
-                matches!(
-                    r,
-                    "verification_required"
-                        | "account_verification_required"
-                        | "reauth_required"
-                        | "oauth_revoked"
-                        | "location_unsupported"
-                        | "client_unsupported"
-                        | "account_ineligible"
-                        | "auth_dead"
-                        | "permanent_ban"
-                        | "account_suspended"
-                        | "account_tos_disabled"
-                        | "tos_violation"
-                        | "suspended"
-                )
-            }));
-    if is_dataplane_credential_lock {
-        let reason = unsched_reason_str.unwrap_or_else(|| "permanent_unschedulable".into());
-        let is_perm_ban = matches!(
-            reason.as_str(),
-            "permanent_ban"
-                | "account_suspended"
-                | "account_tos_disabled"
-                | "tos_violation"
-                | "suspended"
-        ) || (n.permanent_unschedulable
-            && !matches!(
-                reason.as_str(),
-                "verification_required"
-                    | "account_verification_required"
-                    | "reauth_required"
-                    | "oauth_revoked"
-                    | "location_unsupported"
-                    | "client_unsupported"
-                    | "account_ineligible"
-            ));
-        let text = if matches!(
-            reason.as_str(),
-            "verification_required" | "account_verification_required"
-        ) {
-            "需验证"
-        } else if is_perm_ban {
-            "账号永久不可调度"
-        } else {
-            "不可调度"
-        };
-        let (validation_url, appeal_url, detail, at_ms) =
-            extract_verdict_lock_fields(n.health_verdict.as_ref());
-        let mut live_unsched = Map::new();
-        live_unsched.insert("reason".into(), Value::String(reason.clone()));
-        live_unsched.insert("permanent".into(), Value::Bool(is_perm_ban));
-        if matches!(
-            reason.as_str(),
-            "verification_required" | "account_verification_required"
-        ) {
-            live_unsched.insert(
-                "upstream_reason".into(),
-                Value::String("VALIDATION_REQUIRED".into()),
-            );
-        }
-        if let Some(u) = validation_url {
-            live_unsched.insert("validation_url".into(), Value::String(u));
-        }
-        if let Some(u) = appeal_url {
-            live_unsched.insert("appeal_url".into(), Value::String(u));
-        }
-        if let Some(d) = detail {
-            live_unsched.insert("detail".into(), Value::String(d));
-        }
-        if let Some(at) = at_ms {
-            live_unsched.insert("at".into(), Value::from(at));
-        }
-        return json!({
-            "restriction": { "reason": reason, "text": text, "until": null, "permanent": is_perm_ban },
-            "circuit": null,
-            "liveUnschedulable": Value::Object(live_unsched),
-            "modelCooldowns": model_cooldowns,
-            "liveNode": live,
-        });
-    }
-    if in_cooldown {
-        let reason = s(&n.node_cooldown_reason);
-        let text = if matches!(reason.as_deref(), Some("quota" | "quota_exhausted")) {
-            "额度冷却"
-        } else {
-            "冷却中"
-        };
-        let until_v = live["cooldown_until_ms"].as_u64().filter(|v| *v > 0);
-        return json!({
-            "restriction": { "reason": reason.unwrap_or_else(|| "cooldown".into()), "text": text, "until": until_v },
-            "circuit": null,
-            "liveUnschedulable": null,
-            "modelCooldowns": model_cooldowns,
-            "liveNode": live,
-        });
-    }
-    if n.probe_in_flight {
-        return json!({
-            "restriction": { "reason": "probe_in_flight", "text": "探测恢复中", "until": null },
-            "circuit": null,
-            "liveUnschedulable": null,
-            "modelCooldowns": model_cooldowns,
-            "liveNode": live,
-        });
-    }
-    json!({
-        "restriction": null,
-        "circuit": null,
-        "liveUnschedulable": null,
-        "modelCooldowns": model_cooldowns,
-        "liveNode": live
-    })
+    let health = &live["health_verdict"]["gemini"];
+    let restriction = (health["status"] == "restricted").then(|| {
+        json!({
+            "reason":health["reason"],"until":health["next_probe_at_ms"],"text":health["reason"]
+        })
+    });
+    json!({"restriction":restriction,"circuit":null,"modelCooldowns":model_cooldowns,"liveNode":live})
 }
 
 #[async_trait]
@@ -675,31 +640,75 @@ impl SchedulerView for DispatchSchedulerView {
             .collect()
     }
 
-    async fn clear_restriction(&self, env_id: &str) {
-        self.unrest_env(env_id, false).await;
+    async fn credential_replaced(&self, env_id: &str) {
+        self.engine
+            .credential_replaced(HealthCredentialReplacedRequest {
+                node_key: NodeKey::from(format!("gemini_env:{env_id}")),
+                ..Default::default()
+            });
     }
 
-    async fn credential_replaced(&self, env_id: &str) {
-        self.engine.unrest(UnrestRequest {
-            node_key: NodeKey::from(format!("gemini_env:{env_id}")),
-            credential_replaced: true,
+    fn recheck_model(&self, id: &str) -> Option<String> {
+        self.engine
+            .gemini_recheck_model(&format!("gemini_env:{id}"))
+            .map(|m| m.to_string())
+    }
+
+    fn quota_group(&self, model: &str) -> Option<String> {
+        gateway_upstream::gemini_test_group(model)
+    }
+
+    fn model_result(&self, id: &str, model: &str, result: &Value) {
+        let status = result["http_status"]
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok());
+        let group = if status == Some(200) {
+            self.quota_group(model)
+        } else {
+            result["group"].as_str().map(str::to_owned)
+        };
+        let retry = result["retry_at_ms"].as_u64().or_else(|| {
+            result["retry_after_sec"].as_u64().map(|sec| {
+                self.engine
+                    .now_ms()
+                    .saturating_add(sec.saturating_mul(1000))
+            })
+        });
+        let url = result.get("action_url");
+        self.engine.observe_health(HealthObserveRequest {
+            node_key: format!("gemini_env:{id}").into(),
+            source: if model.is_empty() {
+                "refresh"
+            } else {
+                "model_test"
+            }
+            .into(),
+            raw_json: Some(serde_json::json!({
+                "model": model,
+                "credential_generation": result["credential_generation"],
+            })),
+            http_status: status,
+            error_code: result["error_code"]
+                .as_str()
+                .or_else(|| result["code"].as_str())
+                .map(Into::into),
+            upstream_reason: result["upstream_reason"].as_str().map(Into::into),
+            retry_at_ms: retry,
+            message: result["message"]
+                .as_str()
+                .filter(|_| status.is_none())
+                .map(str::to_owned),
+            validation_url: vm2_gemini_admin::prefs::safe_google_validation_url(
+                result.get("validation_url").or(url),
+            ),
+            appeal_url: vm2_gemini_admin::prefs::safe_google_appeal_url(
+                result.get("appeal_url").or(url),
+            ),
+            html_or_edge_403: result["html_or_edge_403"] == true,
+            quota_scope_kind: group.as_ref().map(|_| "quota_group".into()),
+            quota_scope_id: group.map(Into::into),
             ..Default::default()
         });
-    }
-
-    async fn unrest_env(&self, env_id: &str, clear_ban: bool) {
-        let node_key = format!("gemini_env:{env_id}");
-        let _ = self.engine.unrest(UnrestRequest {
-            node_key: NodeKey::from(node_key.as_str()),
-            model_scope: None,
-            permanent_only: false,
-            clear_ban,
-            credential_replaced: false,
-        });
-    }
-
-    async fn clear_permanent_ban(&self, env_id: &str) {
-        self.unrest_env(env_id, true).await;
     }
 
     async fn sync_config_now(&self, reason: &str) {
@@ -707,7 +716,11 @@ impl SchedulerView for DispatchSchedulerView {
     }
 
     fn reset_priority(&self) -> bool {
-        (self.routing)().pointer("/pool/reset_priority") != Some(&Value::Bool(false))
+        let r = (self.routing)();
+        vm2_core::routing::vendors::scheduler(&r, "google")
+            .and_then(|s| s.get("reset_priority"))
+            .or_else(|| r.pointer("/pool/reset_priority"))
+            != Some(&Value::Bool(false))
     }
 }
 
@@ -718,6 +731,7 @@ impl SchedulerView for DispatchSchedulerView {
 pub struct GeminiSlotSync {
     pub store: vm2_store::Store,
     pub tracker: Arc<vm2_oauth::lifecycle::LifecycleTracker>,
+    pub owners: Arc<parking_lot::RwLock<BTreeMap<String, String>>>,
 }
 
 fn canonical_gemini_slot_id(env_id: &str) -> String {
@@ -727,6 +741,13 @@ fn canonical_gemini_slot_id(env_id: &str) -> String {
     } else {
         format!("gemini:{trimmed}")
     }
+}
+
+fn owner_of<'a>(owners: &'a BTreeMap<String, String>, env_id: &str) -> Option<&'a str> {
+    let id = env_id.trim();
+    owners
+        .get(id.strip_prefix("gemini:").unwrap_or(id))
+        .map(String::as_str)
 }
 
 fn opt_non_empty_str(v: Option<&Value>) -> Option<String> {
@@ -924,13 +945,14 @@ impl SlotSync for GeminiSlotSync {
                 self.store.slot_identities(),
                 self.store.credential_lifecycles(),
             );
-            let (idents, lifecycles) = tokio::join!(
+            let (idents, lifecycles, changes) = tokio::join!(
                 ident_repo.list_by_ids(&canonical),
                 lifecycle_repo.list_active_by_slots(&canonical),
+                lifecycle_repo.owner_changes_by_slot(&canonical),
             );
-            let (idents, lifecycles) = match (idents, lifecycles) {
-                (Ok(i), Ok(l)) => (i, l),
-                (Err(e), _) | (_, Err(e)) => {
+            let (idents, lifecycles, changes) = match (idents, lifecycles, changes) {
+                (Ok(i), Ok(l), Ok(c)) => (i, l, c),
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
                     tracing::warn!(error = %e, "[gemini] slot batch read failed");
                     return None;
                 }
@@ -938,13 +960,15 @@ impl SlotSync for GeminiSlotSync {
             let mut batch = SlotReadBatch {
                 identities: HashMap::new(),
                 lifecycles: HashMap::new(),
+                billing_restarted: Default::default(),
                 format_lifecycle: |row, now| {
                     vm2_panel::handlers::slots::lifecycle_view::format_lifecycle_summary(
                         row, now as f64,
                     )
                 },
-                queries: 2,
+                queries: 3,
             };
+            let owners = self.owners.read().clone();
             for (id, slot_id) in env_ids.iter().zip(&canonical) {
                 // Exact `slot_id` match, as the per-row `get` was (the batch also keys raw ids).
                 if let Some(v) = idents
@@ -954,8 +978,15 @@ impl SlotSync for GeminiSlotSync {
                 {
                     batch.identities.insert(id.clone(), v);
                 }
-                if let Some(v) = lifecycles
-                    .get(slot_id)
+                let row = lifecycles.get(slot_id);
+                let foreign = row.is_some_and(|r| {
+                    owned_by_another(r.owner_user_id.as_deref(), owner_of(&owners, id))
+                });
+                if foreign || changes.contains_key(slot_id) {
+                    batch.billing_restarted.insert(id.clone());
+                }
+                if let Some(v) = row
+                    .filter(|_| !foreign)
                     .and_then(|r| serde_json::to_value(r).ok())
                 {
                     batch.lifecycles.insert(id.clone(), v);
@@ -982,6 +1013,7 @@ impl SlotSync for GeminiSlotSync {
     fn lifecycle_summary(&self, env_id: &str) -> Option<Value> {
         let canonical = canonical_gemini_slot_id(env_id);
         let store = self.store.clone();
+        let owner = owner_of(&self.owners.read(), env_id).map(str::to_owned);
         let now = vm2_jscompat::time::now_millis();
         block_on_cp(async move {
             let row = store
@@ -989,10 +1021,33 @@ impl SlotSync for GeminiSlotSync {
                 .get_active_by_slot(&canonical)
                 .await
                 .ok()??;
+            if owned_by_another(row.owner_user_id.as_deref(), owner.as_deref()) {
+                return None;
+            }
             let raw = serde_json::to_value(row).ok()?;
             vm2_panel::handlers::slots::lifecycle_view::format_lifecycle_summary(&raw, now)
         })
         .flatten()
+    }
+
+    fn billing_restarted(&self, env_id: &str) -> bool {
+        let slot = [canonical_gemini_slot_id(env_id)];
+        let store = self.store.clone();
+        let owner = owner_of(&self.owners.read(), env_id).map(str::to_owned);
+        block_on_cp(async move {
+            let repo = store.credential_lifecycles();
+            // An unanswered question must not show another tenant's spend.
+            let (Ok(changes), Ok(row)) = tokio::join!(
+                repo.owner_changes_by_slot(&slot),
+                repo.get_active_by_slot(&slot[0]),
+            ) else {
+                return true;
+            };
+            !changes.is_empty()
+                || row
+                    .is_some_and(|r| owned_by_another(r.owner_user_id.as_deref(), owner.as_deref()))
+        })
+        .unwrap_or(false)
     }
 
     fn lifecycle_event(&self, event: Value) {
@@ -1196,9 +1251,21 @@ impl EnvCatalog for GeminiEnvCatalog {
                 .map(|c| c.public_id)
                 .collect()
         });
+        // Blocked upstream ids are dropped by the collapse itself.
+        let probed = env
+            .get("call_models")
+            .and_then(Value::as_array)
+            .map_or(raw_models, |_| extract("call_models"));
+        let testable =
+            vm2_catalog::gemini_policy::catalog::collapse_antigravity_models(&probed, &idx)
+                .into_iter()
+                .map(|c| c.public_id)
+                .filter(|id| vm2_catalog::gemini::is_syncable(id))
+                .collect();
         let model_efforts = vm2_catalog::gemini_policy::loopback::env_model_efforts(&policy, env);
         ModelProjection {
             raw_enabled,
+            testable,
             visible,
             call_visible,
             model_efforts,
@@ -1433,6 +1500,9 @@ impl vm2_crag::shop::ShopSubscription for GeminiShopSubscription {
     fn status(&self) -> vm2_crag::shop::BoxFut<'_, vm2_crag::error::CragResult<Value>> {
         Box::pin(async move { self.0.status(true).await.map_err(crag_err) })
     }
+    fn sync_credit(&self) -> vm2_crag::shop::BoxFut<'_, vm2_crag::error::CragResult<()>> {
+        Box::pin(async move { self.0.sync_credit().await.map_err(crag_err) })
+    }
     fn renewal_proof(&self) -> vm2_crag::shop::BoxFut<'_, vm2_crag::error::CragResult<String>> {
         Box::pin(async move { self.0.renewal_proof().await.map_err(crag_err) })
     }
@@ -1613,7 +1683,21 @@ fn computer_env(env: &vm2_core::EnvMap) -> vm2_slot::env::SlotEnv {
 
 /// Panel deps carrying the release this image ships (Dockerfile copies VERSION into the project
 /// root; Compose never mounts it). The host's own VERSION can lag behind an image-only upgrade,
-/// so the maintenance gate and its warning compare against this one (#4773).
+/// so the host sync command names this one (#4773).
+/// Whether this image is the formal release `version` of the official repository. release.yml
+/// writes `OFFICIAL_RELEASE` for tag builds only (see Dockerfile); a source, fork, edge or
+/// release candidate build leaves the host to its operator.
+fn is_official_release(project_root: &Path, version: &str) -> bool {
+    let formal = version.split('.').count() == 3
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    formal
+        && std::fs::read_to_string(project_root.join("OFFICIAL_RELEASE")).is_ok_and(|built| {
+            built.trim() == format!("{}@v{version}", vm2_panel::handlers::release::GITHUB_REPO)
+        })
+}
+
 fn panel_deps(
     host: Arc<dyn HostApi>,
     maintenance: Arc<dyn MaintenanceApi>,
@@ -1624,11 +1708,17 @@ fn panel_deps(
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty());
+    deps.official_release = deps
+        .control_plane_version
+        .clone()
+        .filter(|version| is_official_release(project_root, version));
+    deps.install_dir = Some(project_root.to_path_buf());
     deps
 }
 
 /// Inputs of [`build`].
 pub struct GeminiInputs<'a> {
+    pub supplier_tags: Option<Arc<dyn vm2_gemini_admin::collab::SupplierTags>>,
     pub env: &'a vm2_core::EnvMap,
     pub project_root: PathBuf,
     pub data_dir: PathBuf,
@@ -1723,22 +1813,26 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
     deps.computers = identity;
 
     deps.routing = Arc::clone(&i.routing);
-    deps.supplier_tags = Some(Arc::new(vm2_hostports::stores::GeminiSupplierTags(
-        Arc::clone(&i.host.tags),
-    )));
-    let proxy_view = Arc::new(ServiceProxyView {
-        svc: Arc::clone(&i.slots.proxies),
+    deps.supplier_tags = i.supplier_tags.or_else(|| {
+        Some(Arc::new(
+            vm2_hostports::stores::GeminiSupplierTags::with_afo(
+                Arc::clone(&i.host.tags),
+                Arc::clone(&i.host.afo),
+            ),
+        ))
     });
+    let proxy_view = Arc::new(ServiceProxyView::new(Arc::clone(&i.slots.proxies)));
     deps.proxy_pool = Some(Arc::clone(&proxy_view) as Arc<dyn ProxyPoolView>);
 
     let clock: vm2_gemini_admin::panel::Clock =
         Arc::new(|| vm2_jscompat::time::now_millis() as i64);
-    let prefs = Arc::new(SlotPrefs::new(Some(kv_dyn), clock.clone()));
+    let prefs = Arc::new(SlotPrefs::new(Some(kv_dyn)));
     deps.prefs = Arc::clone(&prefs);
     deps.owners = Some(Arc::new(PgOwners {
         store: i.store.clone(),
         gateway_store: Arc::clone(&i.gateway_store),
         cache: Arc::clone(&owners_cache),
+        changes: Arc::clone(&i.slots.owner_changes),
     }));
     deps.scheduler = Arc::new(DispatchSchedulerView {
         engine: Arc::clone(&i.engine),
@@ -1748,6 +1842,7 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
     deps.slot_sync = Arc::new(GeminiSlotSync {
         store: i.store.clone(),
         tracker: Arc::clone(&i.slots.tracker),
+        owners: Arc::clone(&owners_cache),
     });
     deps.catalog = Arc::new(GeminiEnvCatalog {
         policy: Arc::clone(&i.policy_store.gemini),
@@ -1890,8 +1985,8 @@ impl TargetResolver for DeferredTargets {
     }
 }
 
-/// Register all 4 Leader-gated Gemini background jobs (`gemini_subscription_maintain`,
-/// `gemini_prewarm`, `gemini_account_check`, `gemini_usage_probe`).
+/// Register the Leader-gated Gemini background jobs (`gemini_subscription_maintain`,
+/// `gemini_prewarm`, `gemini_account_check`, `gemini_usage_probe`, `gemini_host_sync`).
 pub fn register_jobs(runner: &Arc<vm2_jobs::JobRunner>, plane: &GeminiPlane, crs_mock: bool) {
     let monitor = plane.panel.attach_usage_probe();
     vm2_gemini_admin::background::register(
@@ -2130,12 +2225,13 @@ mod tests {
 
     fn make_gemini_panel(svc: Arc<ProxyService>, host: Arc<FakeGeminiHost>) -> Arc<GeminiPanel> {
         let mut deps = GeminiPanelDeps::new(host, Arc::new(StubMaintenance));
-        deps.proxy_pool = Some(Arc::new(ServiceProxyView { svc }));
+        deps.proxy_pool = Some(Arc::new(ServiceProxyView::new(svc)));
         Arc::new(GeminiPanel::new(deps))
     }
 
     fn admin_auth() -> AuthContext {
         AuthContext {
+            scope: None,
             kind: AuthKind::Master,
             user: Some("master".into()),
             role: Some("admin".into()),
@@ -2191,6 +2287,247 @@ mod tests {
                 }
             }
         })
+    }
+
+    /// Blocker 1 (2.0.233 cutover): the inventory's proxy lookups each took `ProxyService.ctl`
+    /// (FIFO, held by the prober and panel writes across their PostgreSQL save) through
+    /// `block_in_place` + a 5 s wait, once per environment. `snapshot()` takes the lock ONCE per
+    /// load; when the lock stays busy past the wait it renders from the previous copy instead of
+    /// queueing, and every lookup on the copy is answered from memory.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inventory_pool_snapshot_takes_the_lock_once_and_never_queues_behind_a_busy_save() {
+        let rows: Vec<JsObject> = (0..1_085)
+            .map(|i| {
+                make_proxy_row(
+                    &format!("px-{i}"),
+                    "socks5",
+                    "198.51.100.7",
+                    1_000.0 + i as f64,
+                    Some("u"),
+                    Some("p"),
+                    Some(&format!("lbl-{i}")),
+                    false,
+                    false,
+                    (i % 2 == 0).then_some("owner-a"),
+                    &[],
+                )
+            })
+            .collect();
+        let (svc, _pers) = make_proxy_service(rows);
+        let view = ServiceProxyView::new(svc.clone());
+
+        let started = std::time::Instant::now();
+        let copy = view
+            .snapshot(Duration::from_millis(1_500))
+            .await
+            .expect("copy");
+        let first_ms = started.elapsed().as_millis();
+        assert_eq!(copy.proxies(Some("owner-a")).len(), 543);
+        assert_eq!(copy.proxies(None).len(), 542);
+        let auth = copy.with_auth("px-3").expect("row");
+        assert_eq!(auth["username"], json!("u"), "{auth}");
+        assert_eq!(copy.label_of("px-3"), Some(Some("lbl-3".to_owned())));
+        assert_eq!(copy.label_of("px-missing"), Some(None));
+        assert!(copy.bind_limit_gemini().is_some());
+
+        // A prober / panel write holds the pool lock across a slow save: the next load waits at
+        // most its bound and renders from the previous copy; it does not queue behind the save.
+        let held = svc.ctl.lock().await;
+        let started = std::time::Instant::now();
+        let again = view
+            .snapshot(Duration::from_millis(100))
+            .await
+            .expect("previous copy");
+        let busy_ms = started.elapsed().as_millis();
+        assert!(
+            busy_ms < 1_000,
+            "queued behind the held pool lock: {busy_ms} ms"
+        );
+        assert_eq!(again.proxies(Some("owner-a")).len(), 543);
+        drop(held);
+        eprintln!(
+            "BENCH gemini pool snapshot proxies=1085: first copy={first_ms}ms, lock held -> \
+             previous copy in {busy_ms}ms (bound 100ms)"
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_list_overlaps_save_and_never_reuses_a_revoked_owner() {
+        let rows = ["old", "new"].map(|id| {
+            make_proxy_row(
+                id,
+                "socks5",
+                "198.51.100.7",
+                1080.0,
+                None,
+                None,
+                None,
+                false,
+                false,
+                Some(id),
+                &[],
+            )
+        });
+        let (svc, _) = make_proxy_service(rows.to_vec());
+        let mut first = svc.write_pool().await;
+        first.pool.remove("old").unwrap();
+        assert!(first.rows_changed());
+        let read = || async {
+            tokio::time::timeout(Duration::from_secs(1), svc.list_copy())
+                .await
+                .expect("list queued behind persistence")
+        };
+        let (a, b) = tokio::join!(read(), read());
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(a.rows.len(), 2);
+        drop(first);
+
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let writer = tokio::spawn({
+            let svc = svc.clone();
+            async move {
+                let _guard = svc.write_pool().await;
+                ready.send(()).unwrap();
+                std::future::pending::<()>().await;
+            }
+        });
+        started.await.unwrap();
+        let during = read().await;
+        assert_eq!(during.rows.len(), 1);
+        assert_eq!(
+            during.rows[0].get("id").and_then(JsValue::as_str),
+            Some("new")
+        );
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+        svc.ctl.lock().await.pool.remove("new").unwrap();
+        assert!(read().await.rows.is_empty());
+    }
+
+    /// R25 P2-2: `last_copy` only moves forward. A reader that copied the pool, then lost the
+    /// CPU while a write and a newer read landed, cannot bring the older rows back when it resumes.
+    #[tokio::test]
+    async fn r25_p2_2_a_preempted_stale_reader_cannot_overwrite_a_newer_pool_copy() {
+        let rows: Vec<JsObject> = (0..3)
+            .map(|i| {
+                make_proxy_row(
+                    &format!("px-{i}"),
+                    "socks5",
+                    "198.51.100.7",
+                    1_000.0 + i as f64,
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                    None,
+                    &[],
+                )
+            })
+            .collect();
+        let (svc, _pers) = make_proxy_service(rows);
+        // The stale reader copies under `ctl`, then is preempted before publishing.
+        let stale = {
+            let ctl = svc.ctl.lock().await;
+            svc.copy_locked(&ctl)
+        };
+        assert_eq!(stale.rows.len(), 3);
+        // Meanwhile a write removes a row and a newer reader publishes its copy.
+        svc.ctl.lock().await.pool.remove("px-0").expect("remove");
+        let newer = svc.pool_copy(Duration::from_millis(500)).await;
+        assert_eq!(newer.rows.len(), 2);
+        // The stale reader resumes: its older copy is refused.
+        assert!(
+            !svc.publish_copy(stale),
+            "an older copy must not replace a newer one"
+        );
+        // A contended read answers the newer copy.
+        let held = svc.ctl.lock().await;
+        let fallback = svc.pool_copy(Duration::from_millis(20)).await;
+        drop(held);
+        assert!(Arc::ptr_eq(&fallback, &newer));
+        assert_eq!(fallback.rows.len(), 2);
+    }
+
+    struct EmptySlotData;
+    #[async_trait]
+    impl vm2_panel::handlers::slots::SlotDataSource for EmptySlotData {
+        async fn records(&self) -> Vec<Value> {
+            Vec::new()
+        }
+        async fn inputs(
+            &self,
+            _records: &[Value],
+            _bypass: bool,
+        ) -> vm2_panel::handlers::slots::view::ListInputs {
+            vm2_panel::handlers::slots::view::ListInputs::default()
+        }
+    }
+
+    /// Blocker 2 (2.0.233 cutover, `/vms` `pool=` 1.1-17.8 s, slot diagnose 5.5-6 s): the `/vms`
+    /// pool phase and `diagnose` read the pool through `ProxyService::pool_copy`, which waits at
+    /// most its bound for `ctl` (held by the prober / exit writes across their PostgreSQL save)
+    /// and then answers the last copy, and the 1085 public views are built off the lock.
+    #[tokio::test(start_paused = true)]
+    async fn vms_pool_phase_reads_the_pool_without_queueing_behind_a_held_pool_lock() {
+        let rows: Vec<JsObject> = (0..1_085)
+            .map(|i| {
+                make_proxy_row(
+                    &format!("px-{i}"),
+                    "socks5",
+                    "198.51.100.7",
+                    1_000.0 + i as f64,
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                    None,
+                    &[],
+                )
+            })
+            .collect();
+        let (svc, _pers) = make_proxy_service(rows);
+        let facts = Arc::new(crate::cp_wire::p10live::ProcessDashboardFacts {
+            proxies: svc.clone(),
+            slots: Arc::new(vm2_panel::services::NoSlots),
+            cluster_nodes: Arc::new(StubNodes),
+            started: std::time::Instant::now(),
+            slot_data: Arc::new(EmptySlotData),
+            host_memory: None,
+        });
+
+        let cold = facts.pool_snapshot_async().await.expect("pool snapshot");
+        assert_eq!(cold["totals"]["total"], json!(1_085));
+
+        // Make the in-progress write distinguishable from the last published copy.
+        let wait = vm2_panel::handlers::proxies::POOL_READ_WAIT;
+        let previous = svc.pool_copy(wait).await;
+        let mut held = svc.ctl.lock().await;
+        held.pool.remove("px-0").expect("remove px-0");
+
+        // Tokio advances the lock timers together, excluding CPU time spent rendering
+        // 8 x 1085 public views in spawn_blocking. An unbounded lock wait must fail here.
+        let phases = futures_util::future::join_all((0..8).map(|_| {
+            let f = facts.clone();
+            tokio::spawn(async move { f.pool_snapshot_async().await })
+        }));
+        let (phases, ipv6_cfg) = tokio::time::timeout(wait * 2, async {
+            tokio::join!(phases, svc.pool_copy(wait))
+        })
+        .await
+        .expect("pool reads queued behind the held lock");
+        for p in phases {
+            let p = p.expect("join").expect("pool snapshot");
+            assert_eq!(p["totals"]["total"], json!(1_085));
+        }
+        assert_eq!(ipv6_cfg.rows.len(), 1_085);
+        assert!(Arc::ptr_eq(&ipv6_cfg, &previous));
+
+        // A write the reader did not see while the lock was held shows up on the next free read.
+        drop(held);
+        let after = facts.pool_snapshot_async().await.expect("pool snapshot");
+        assert_eq!(after["totals"]["total"], json!(1_084));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2532,6 +2869,9 @@ mod tests {
             effective_in_flight: 2,
             max_concurrency: 20,
             effective_max_concurrency: 8,
+            sticky_overflow: 0,
+            sticky_overflow_usable: 0,
+            sticky_overflow_limit: None,
             kernel_busy: false,
             kernel_ready_slots: None,
             active_sessions: 0,
@@ -2640,42 +2980,56 @@ mod tests {
         assert_eq!(qs["model_count"], json!(1));
         assert_eq!(qs["available_count"], json!(1));
 
-        // Verification lock with permanent_unschedulable == false still surfaces liveUnschedulable & action_url.
         let mut locked = node.clone();
         locked.schedulable = false;
-        locked.permanent_unschedulable = false;
-        locked.permanent_reason = None;
-        locked.unschedulable_reason = Some("verification_required".into());
-        locked.health_verdict = Some(json!({
-            "findings": [{
-                "code": "verify_account",
-                "since": 1_765_000_123_000_u64,
-                "message": "403 VALIDATION_REQUIRED",
-                "action_url": "https://accounts.google.com/signin/continue?sarp=1&scc=1&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&plt=AKgnsbt7"
-            }]
-        }));
-        let locked_rest = environment_restriction_of(Some(&locked), 2_000);
-        assert_eq!(
-            locked_rest["liveUnschedulable"]["reason"],
-            json!("verification_required")
+        locked.health_verdict = Some(
+            json!({"gemini":{"status":"restricted", "reason":"VALIDATION_REQUIRED", "next_probe_at_ms":4000}}),
         );
-        assert_eq!(locked_rest["liveUnschedulable"]["permanent"], json!(false));
+        let restriction = environment_restriction_of(Some(&locked), 2_000);
+        assert_eq!(restriction["restriction"]["reason"], "VALIDATION_REQUIRED");
+        assert_eq!(restriction["restriction"]["until"], 4000);
+    }
+
+    #[test]
+    fn policy_switch_never_changes_which_models_an_account_is_tested_with() {
+        use vm2_gemini_admin::testchat::{PolicyTestChatModels, TestChatModels};
+        let env = json!({"models": [
+            "gemini-4-neon-low", "gemini-3.8-flash-high", "gemini-9-unseen", "tab_flash",
+        ]});
+        let project = |policy: &vm2_catalog::gemini_policy::policy::ModelPolicy| {
+            GeminiEnvCatalog {
+                policy: Arc::new(vm2_catalog::Live::new(policy.clone())),
+            }
+            .project_models(&env)
+        };
+        let seed = vm2_catalog::gemini_policy::policy::ModelPolicy::seed();
+        let mut off = seed.clone();
+        off.allow_third_party_models = false;
+        for row in &mut off.rows {
+            row.enabled = false;
+        }
+        let expected = ["gemini-4-neon", "gemini-3.8-flash", "gemini-9-unseen"];
+        assert_eq!(project(&seed).testable, expected);
+        let disabled = project(&off);
+        assert_eq!(disabled.testable, expected);
+        assert!(disabled.visible.is_empty());
+
+        let off = Arc::new(off);
+        let models = PolicyTestChatModels {
+            policy: Arc::new(move || off.clone()),
+        };
         assert_eq!(
-            locked_rest["liveUnschedulable"]["upstream_reason"],
-            json!("VALIDATION_REQUIRED")
+            models.resolve("gemini-3.8-flash", None, false, &env, &Value::Null),
+            Some(("gemini-3.8-flash".into(), Some("high".into())))
         );
-        assert_eq!(
-            locked_rest["liveUnschedulable"]["validation_url"],
-            json!(
-                "https://accounts.google.com/signin/continue?sarp=1&scc=1&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&plt=AKgnsbt7"
-            )
-        );
-        assert_eq!(
-            locked_rest["liveNode"]["health_verdict"]["findings"][0]["action_url"],
-            json!(
-                "https://accounts.google.com/signin/continue?sarp=1&scc=1&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&plt=AKgnsbt7"
-            )
-        );
+        for id in expected {
+            assert!(
+                models
+                    .resolve(id, None, false, &env, &Value::Null)
+                    .is_some(),
+                "{id}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2690,9 +3044,9 @@ mod tests {
         };
         let response = engine.observe_health(scheduler_proto::HealthObserveRequest {
             node_key: "gemini_env:replaced".into(),
-            source: "kernel_health".into(),
-            http_status: Some(403),
-            error_code: Some("reauth_required".into()),
+            source: "refresh".into(),
+            http_status: Some(400),
+            error_code: Some("invalid_grant".into()),
             ..Default::default()
         });
         assert_eq!(response.accepted, 1);
@@ -2708,14 +3062,201 @@ mod tests {
         assert!(batch.credential_health_upserts.is_empty());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn large_150_env_gemini_host_list_over_real_uds_succeeds_for_panel_and_suppliers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let tmp = std::path::PathBuf::from(format!("/tmp/kin-gem150-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Build a realistic >1.5 MiB (150-env) `/list` payload with representative
+        // top-level keys and 23 per-environment keys.
+        let pad = "x".repeat(9_600);
+        let envs: Vec<Value> = (0..150)
+            .map(|i| {
+                json!({
+                    "id": format!("gem-{i:03}"),
+                    "name": format!("Gemini Env {i:03}"),
+                    "account": { "email": format!("gem-{i:03}@example.com"), "project": format!("proj-{i:03}") },
+                    "active_slots": 0,
+                    "auth_method": "oauth",
+                    "auth_state": "authorized",
+                    "capabilities": { "tools": true, "images": true, "note": pad },
+                    "computer_profile": { "os": "linux", "arch": "x86_64" },
+                    "crag_license": { "valid": true, "seat": format!("seat-{i:03}") },
+                    "created_at": "2026-12-01T00:00:00Z",
+                    "credential_state": "ready",
+                    "inference_binding": { "mode": "crag_subscription" },
+                    "kernel_version": "6.0.33",
+                    "last_inference": null,
+                    "max_concurrency": 4,
+                    "max_sessions": 8,
+                    "models": ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-4-neon-low", "gemini-4-neon-high", "gemini-3.1-pro-high", "gemini-3.1-pro-low", "gemini-3-flash", "gemini-3.1-flash-image"],
+                    "models_discovered": ["gemini-2.5-pro", "gemini-2.5-flash"],
+                    "proxy_id": format!("px-{:02}", i % 10),
+                    "runtime_ready": true,
+                    "slot": { "status": "running" },
+                    "telemetry_enabled": true,
+                    "updated_at": "2026-12-19T10:00:00Z"
+                })
+            })
+            .collect();
+        let payload_bytes = serde_json::to_vec(&json!({
+            "environments": envs,
+            "oauth_runtime_issue": null,
+            "payload_issue": null,
+            "payload_mode": "crag_subscription",
+            "payload_state": "ready",
+            "release_activated": "6.0.33"
+        }))
+        .unwrap();
+        assert!(
+            payload_bytes.len() > 1_500_000,
+            "fixture must exceed 1.5 MiB (was {} bytes)",
+            payload_bytes.len()
+        );
+
+        let sock = tmp.join("control.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let body_for_srv = payload_bytes.clone();
+        let srv = tokio::spawn(async move {
+            // Serve 3 requests: (1) Content-Length for GET /api/panel/gemini,
+            // (2) Transfer-Encoding: chunked for suppliers HostApi::call("list", {}),
+            // (3) Connection: close for extra verification.
+            for req_idx in 0..3usize {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 4096];
+                let _ = stream.read(&mut req_buf).await;
+                if req_idx == 1 {
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    for chunk in body_for_srv.chunks(65_536) {
+                        let hdr = format!("{:x}\r\n", chunk.len());
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(chunk).await;
+                        let _ = stream.write_all(b"\r\n").await;
+                    }
+                    let _ = stream.write_all(b"0\r\n\r\n").await;
+                } else {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body_for_srv.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&body_for_srv).await;
+                }
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let host_client = Arc::new(
+            HostClient::new(&sock)
+                .with_platform_check(false)
+                .with_retry_delays(Vec::new()),
+        );
+        let (svc, _pers) = make_proxy_service(Vec::new());
+        let mut deps = GeminiPanelDeps::new(host_client.clone(), Arc::new(StubMaintenance));
+        deps.proxy_pool = Some(Arc::new(ServiceProxyView::new(svc)));
+        deps.catalog = Arc::new(GeminiEnvCatalog {
+            policy: Arc::new(vm2_catalog::Live::new(
+                vm2_catalog::gemini_policy::policy::ModelPolicy::seed(),
+            )),
+        });
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&reads);
+        let io_thread = std::thread::current().id();
+        deps.scheduler = Arc::new(DispatchSchedulerView {
+            engine: Arc::new(SchedulerEngine::new(
+                scheduler_core::EngineOptions::default(),
+            )),
+            on_resync: Arc::new(|_| {}),
+            routing: Arc::new(move || {
+                assert_ne!(
+                    std::thread::current().id(),
+                    io_thread,
+                    "inventory projection must leave the admission I/O thread"
+                );
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                json!({"pool":{"reset_priority":true}})
+            }),
+        });
+        let panel = Arc::new(GeminiPanel::new(deps));
+
+        // 1. Real `GET /api/panel/gemini` over >1.5 MiB UDS response -> available=true, 150 envs!
+        let started = std::time::Instant::now();
+        let auth = admin_auth();
+        let (status, doc) = resp_json(
+            vm2_gemini_admin::axum_routes::dispatch_buffered(
+                &panel,
+                &panel_meta("GET", "/api/panel/gemini"),
+                Some(&auth),
+                "GET",
+                "/api/panel/gemini",
+                Vec::new(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(doc["ok"], json!(true));
+        assert_eq!(
+            doc["data"]["available"],
+            json!(true),
+            "must NOT fail with gemini_host_protocol_error: {doc}"
+        );
+        assert_eq!(
+            doc["data"]["environments"].as_array().map(Vec::len),
+            Some(150),
+            "GET /api/panel/gemini must return all 150 environments"
+        );
+
+        eprintln!("150-env UDS inventory {:?}", started.elapsed());
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // 2. Real chunked >1.5 MiB `/list` -> `GET /api/panel/suppliers` aggregation includes all 150 Gemini suppliers!
+        let listed = HostApi::call(host_client.as_ref(), "list", json!({}))
+            .await
+            .expect("chunked >1.5 MiB /list must succeed");
+        let listed_envs = listed["environments"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(listed_envs.len(), 150);
+        let gemini_tags: Vec<(String, Value)> = (0..150)
+            .map(|i| {
+                (
+                    format!("gem-{i:03}"),
+                    json!({
+                        "supplier_id": format!("sup-gem-{i:03}"),
+                        "supplier_name": format!("Supplier {i:03}"),
+                        "updated_at": "2026-12-19T10:00:00Z"
+                    }),
+                )
+            })
+            .collect();
+        let suppliers = vm2_panel::handlers::slots::ops::aggregate_catalog(
+            &[],
+            &[],
+            &listed_envs,
+            &gemini_tags,
+        );
+        assert_eq!(
+            suppliers.len(),
+            150,
+            "GET /api/panel/suppliers must include all 150 Gemini suppliers"
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pg_sync_for_read_writes_nothing_when_slot_identities_already_match() {
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
@@ -2844,6 +3385,22 @@ mod tests {
             75,
             "every gemini slot must have a unique slot_seq"
         );
+        // Login can create a slot before init learns the email. Even a failed init
+        // must fill that row without merging it with another slot for the same user.
+        let ensure = |email| {
+            GeminiSlotSync::ensure_gemini_slot_identity(&store, "gemini-new", email, None, None)
+        };
+        assert!(ensure(None).await);
+        assert!(!ensure(Some("g7@example.com")).await);
+        let new_slot = store
+            .slot_identities()
+            .get("gemini:gemini-new")
+            .await
+            .expect("get new slot")
+            .expect("new slot");
+        assert_eq!(new_slot.email, ident.email);
+        assert_eq!(new_slot.email.as_deref(), Some("g7@example.com"));
+        assert_ne!(new_slot.slot_seq, ident.slot_seq);
         drop(pool);
         admin
             .get()
@@ -2902,9 +3459,10 @@ mod tests {
     }
 
     // #4773: only the image was upgraded, so the host bundle and the host VERSION both still say
-    // 2.0.231. The gate must use the image's VERSION and refuse the payload job.
+    // 2.0.231. The payload job is refused, and the panel must name the image's VERSION as the
+    // release to sync the host to.
     #[tokio::test]
-    async fn maintenance_gate_uses_the_image_version_not_the_host_version() {
+    async fn maintenance_status_names_the_image_version_not_the_host_version() {
         use vm2_gemini_admin::gemini_host::maintenance::MaintenanceOp;
         struct HostOnOldRelease(parking_lot::Mutex<Vec<MaintenanceOp>>);
         #[async_trait]
@@ -2955,5 +3513,113 @@ mod tests {
         .await;
         assert_eq!(status, axum::http::StatusCode::CONFLICT, "{body}");
         assert_eq!(*maint.0.lock(), vec![MaintenanceOp::Status]);
+        let path = "/api/panel/gemini/maintenance";
+        let (_, body) = resp_json(
+            vm2_gemini_admin::axum_routes::dispatch_buffered(
+                &panel,
+                &panel_meta("GET", path),
+                Some(&admin_auth()),
+                "GET",
+                path,
+                Vec::new(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(body["data"]["control_plane_version"], "2.0.238", "{body}");
+    }
+
+    #[test]
+    fn only_a_formal_official_release_may_sync_the_host() {
+        let root = std::env::temp_dir().join(format!("vm2-gemini-official-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let official = |built: &str, version: &str| {
+            std::fs::write(root.join("OFFICIAL_RELEASE"), built).unwrap();
+            is_official_release(&root, version)
+        };
+        assert!(official("dofastted/vm2api@v2.0.274\n", "2.0.274"));
+        for (built, version) in [
+            ("\n", "2.0.274"),
+            ("someone/vm2api@v2.0.274\n", "2.0.274"),
+            ("dofastted/vm2api@v2.0.273\n", "2.0.274"),
+            ("dofastted/vm2api@v2.0.274-rc.1\n", "2.0.274-rc.1"),
+        ] {
+            assert!(!official(built, version), "{built}");
+        }
+        std::fs::remove_file(root.join("OFFICIAL_RELEASE")).unwrap();
+        assert!(!is_official_release(&root, "2.0.274"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Only an unreachable maintenance service leaves "no Google host" and "host down" alike; the
+    // install directory the panel already sees (`share/` is mounted) tells them apart.
+    #[tokio::test]
+    async fn unreachable_maintenance_says_whether_a_google_host_was_installed() {
+        use vm2_gemini_admin::gemini_host::maintenance::MaintenanceOp;
+        struct Unreachable(&'static str);
+        #[async_trait]
+        impl MaintenanceApi for Unreachable {
+            async fn call(&self, _op: MaintenanceOp, _body: Value) -> Result<Value, GeminiError> {
+                Err(GeminiError::coded(self.0, 503))
+            }
+        }
+        async fn status(root: &Path, code: &'static str) -> Value {
+            let host = Arc::new(FakeGeminiHost {
+                env: None,
+                credential: None,
+                fail_create: false,
+                created_payloads: parking_lot::Mutex::new(Vec::new()),
+            });
+            let panel = Arc::new(GeminiPanel::new(panel_deps(
+                host,
+                Arc::new(Unreachable(code)) as Arc<dyn MaintenanceApi>,
+                root,
+            )));
+            let path = "/api/panel/gemini/maintenance";
+            let (status, body) = resp_json(
+                vm2_gemini_admin::axum_routes::dispatch_buffered(
+                    &panel,
+                    &panel_meta("GET", path),
+                    Some(&admin_auth()),
+                    "GET",
+                    path,
+                    Vec::new(),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+            body["data"].clone()
+        }
+        let root =
+            std::env::temp_dir().join(format!("vm2-gemini-host-presence-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let unavailable = "gemini_maintenance_unavailable";
+
+        // Never installed: the directory is plainly absent.
+        assert_eq!(status(&root, unavailable).await["host_installed"], false);
+
+        std::fs::create_dir_all(root.join("share/gemini")).unwrap();
+        let installed = status(&root, unavailable).await;
+        assert_eq!(installed["host_installed"], true, "{installed}");
+        assert_eq!(installed["code"], unavailable);
+        assert_eq!(installed["bootstrap_required"], true);
+        assert!(installed.get("install_dir").is_none(), "{installed}");
+
+        // Any other read error is "cannot tell", never "not installed".
+        std::fs::remove_dir_all(root.join("share")).unwrap();
+        std::fs::write(root.join("share"), "not a directory").unwrap();
+        let unreadable = status(&root, unavailable).await;
+        assert_eq!(
+            unreadable.get("host_installed"),
+            Some(&Value::Null),
+            "{unreadable}"
+        );
+
+        // Other failures keep their old shape.
+        let timeout = status(&root, "gemini_maintenance_timeout").await;
+        assert!(timeout.get("host_installed").is_none(), "{timeout}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1819,8 +1819,14 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
         })
     };
     let si = slot_ident.as_ref();
-    let reset_priority =
-        at(Some(&ctx.routing), &["pool", "reset_priority"]) != Some(&Value::Bool(false));
+    let provider = match t.as_str() {
+        "codex_vm" => "openai",
+        "gemini_env" => "google",
+        _ => "anthropic",
+    };
+    let reset_priority = vm2_core::routing::vendors::scheduler(&ctx.routing, provider)
+        .and_then(|p| p.get("reset_priority"))
+        != Some(&Value::Bool(false));
     let mut out = member.as_object().cloned().unwrap_or_default();
     let mut put = |k: &str, v: Value| {
         out.insert(k.into(), v);
@@ -2232,18 +2238,22 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
             ),
             max_conc,
         );
-        let schedulable = env.is_none_or(|e| {
-            e.get("enabled") != Some(&Value::Bool(false))
-                && e.get("schedulable") != Some(&Value::Bool(false))
-                && e.get("healthy") != Some(&Value::Bool(false))
-        });
+        // Host inventories can outlive a binding. Only a live verdict can open a
+        // host slot. Standalone AI Plan members have no host inventory entry.
+        let has_verdict = lnv("health_verdict").is_some_and(|v| v["gemini"].is_object());
+        let schedulable = if has_verdict {
+            lnv("schedulable") == Some(&Value::Bool(true))
+                && lnv("availability_state").and_then(Value::as_str) == Some("available")
+        } else {
+            env.is_none()
+        };
         let unsched_reason = if schedulable {
             Value::Null
         } else {
-            ev("unschedulable_reason")
-                .filter(|v| truthy(v))
+            nn(lnv("unschedulable_reason"))
+                .or_else(|| lnv("unavailable_reasons")?.get(0))
                 .cloned()
-                .unwrap_or(json!("schedulable_false"))
+                .unwrap_or(json!("model_test_pending"))
         };
         let (state, restricted, rr, ur) = two_state(
             ln,
@@ -3146,26 +3156,44 @@ async fn pool_patch(
             )?);
         }
         let ctx = build_live_ctx(&d, &p7.store, now).await?;
-        if changed("exclusive_members")
-            || changed("system_prompt_mode")
-            || changed("provider_scope")
-            || changed("enabled")
-        {
+        // body 带 members 键 = 成员整表替换（旧 Node 版 PATCH 的行为，移植到 Rust 时被
+        // 遗漏，导致面板编辑弹窗勾选入池账号保存后被静默丢弃）；否则配置相关字段变化
+        // 时，仅对既有成员做约束复评。
+        let member_list = if body.as_object().is_some_and(|o| o.contains_key("members")) {
+            let list = normalize_member_list(body.get("members"), &ctx.vm_by_id, &ctx.ep_by_id)?;
             let mut target = next_v.clone();
             target["id"] = json!(id);
-            let members = existing
-                .get("members")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
             warnings.extend(evaluate_member_conflicts(
                 &target,
-                &members,
+                &list,
                 &all,
                 &ctx.vm_by_id,
                 &ctx.routing,
             )?);
-        }
+            Some(list)
+        } else {
+            if changed("exclusive_members")
+                || changed("system_prompt_mode")
+                || changed("provider_scope")
+                || changed("enabled")
+            {
+                let mut target = next_v.clone();
+                target["id"] = json!(id);
+                let members = existing
+                    .get("members")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                warnings.extend(evaluate_member_conflicts(
+                    &target,
+                    &members,
+                    &all,
+                    &ctx.vm_by_id,
+                    &ctx.routing,
+                )?);
+            }
+            None
+        };
         let updated = repo
             .update(&id, &next)
             .await?
@@ -3176,6 +3204,24 @@ async fn pool_patch(
                 message: "分组池不存在".into(),
                 conflicting_pools: None,
             })?;
+        let mut updated = updated;
+        if let Some(list) = member_list {
+            let maps: Vec<Map<String, Value>> =
+                list.iter().filter_map(|m| m.as_object().cloned()).collect();
+            match repo.set_members(&id, &maps).await {
+                Ok(c) => {
+                    if let Some(p) = c.publish(p7.store.cache().as_ref()) {
+                        updated = p;
+                    }
+                }
+                Err(e) => {
+                    // set_members 失败回滚池配置（同 Node 版 update(id, existing)）。
+                    let rollback = existing.as_object().cloned().unwrap_or_default();
+                    let _ = repo.update(&id, &rollback).await;
+                    return Err(e.into());
+                }
+            }
+        }
         // Keep the legacy vm_pools row in sync (errors ignored, like Node).
         if let Ok(c) = p7.store.db().write().await {
             let _ = c
@@ -3510,6 +3556,16 @@ mod saturation_attribute_tests {
         assert_eq!(gem_m["weight_tier_mode"], json!("auto_7d_reset"));
         assert_eq!(gem_m["base_weight_tier"], json!(4));
         assert_eq!(gem_m["effective_weight_tier"], json!(4));
+        assert_eq!(gem_m["schedulable"], false);
+
+        ctx.live_nodes.insert(
+            "gemini_env:gem-1".into(),
+            json!({
+                "schedulable": false, "availability_state": "unavailable",
+                "unschedulable_reason": "reauth_required",
+                "health_verdict": {"gemini": {"status": "reauth_required"}}
+            }),
+        );
 
         // Manual override on Gemini stays manual.
         ctx.gemini_prefs =
@@ -3521,6 +3577,8 @@ mod saturation_attribute_tests {
         );
         assert_eq!(gem_man["weight_tier_mode"], json!("manual"));
         assert_eq!(gem_man["base_weight_tier"], json!(8));
+        assert_eq!(gem_man["schedulable"], false);
+        assert_eq!(gem_man["unschedulable_reason"], "reauth_required");
 
         // Genuine 6.5d weekly reset (P1) must NOT be clobbered by a stale live_node weight_tier.
         ctx.vm_by_id.insert(

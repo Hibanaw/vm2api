@@ -8,11 +8,13 @@ use super::unified_http::{
 };
 use super::ws_codec::{
     WsConnectionReplay, WsTurnObserver, decode_ws_response_create_frame, is_ws_protocol_warmup,
-    peek_ws_control_frame_kind, response_interrupt_accepted_frame, ws_extract_request_defaults,
-    ws_frame_body_session_fields, ws_http_error_to_frame,
+    normalize_ws_responses_input, peek_ws_control_frame_kind, response_interrupt_accepted_frame,
+    ws_extract_request_defaults, ws_frame_body_session_fields, ws_http_error_to_frame,
+    ws_rendered_error_frame,
 };
 use super::ws_session::{remember_ws_turn_replay, resolve_ws_turn_replay};
 use super::*;
+use axum::body::Body;
 use bytes::Bytes;
 use compact_str::CompactString;
 use gateway_ir::CanonicalStreamError;
@@ -1567,8 +1569,33 @@ async fn agent_session_billing_ctx_passes_extra_fields_and_writes_none_when_unpr
         .record_outcome(200, Some(&usage_unpriced), None, None, None, None)
         .await;
 
+    let mut capped = ctx_unpriced;
+    capped.api_key.quota_requests = 1;
+    capped.stream = true;
+    let before = auth.deltas.lock().unwrap().len();
+    capped
+        .record_outcome(502, None, None, Some("agent_stream_incomplete"), None, None)
+        .await;
+    assert_eq!(auth.deltas.lock().unwrap().len(), before);
+    capped
+        .record_outcome(
+            200,
+            Some(&AgentSessionTerminalUsage::default()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+    {
+        let deltas = auth.deltas.lock().unwrap();
+        assert_eq!(deltas.len(), before + 1);
+        assert_eq!(deltas.last().unwrap().requests, 1);
+    }
     let rows = sink.rows.lock().unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[2].status, Some(502));
+    assert_eq!(rows[3].status, Some(200));
 
     let r0 = &rows[0];
     assert_eq!(r0.cache_creation_1h_tokens, 1_000_000);
@@ -1658,4 +1685,68 @@ fn ws_connection_replay_recognizes_tool_search_call_as_prior_assistant_turn() {
     assert_eq!(expanded.len(), 3);
     assert_eq!(expanded[1]["type"], "tool_search_call");
     assert_eq!(expanded[2]["type"], "tool_search_output");
+}
+
+#[test]
+fn ws_retry_after_only_carries_one_bounded_numeric_hint() {
+    use http::{HeaderMap, HeaderValue, StatusCode};
+    let make = |status, values: &[&str]| {
+        let mut headers = HeaderMap::new();
+        for v in values {
+            headers.append(http::header::RETRY_AFTER, HeaderValue::from_str(v).unwrap());
+        }
+        ws_rendered_error_frame(&gateway_proto::wire::RenderedClientResponse {
+            status,
+            headers,
+            body: bytes::Bytes::from_static(br#"{"error":{"code":"overloaded","message":"busy"}}"#),
+        })
+    };
+    assert_eq!(
+        make(StatusCode::TOO_MANY_REQUESTS, &["12"])["headers"]["retry-after"],
+        "12"
+    );
+    assert_eq!(
+        make(StatusCode::SERVICE_UNAVAILABLE, &["605100"])["headers"]["retry-after"],
+        "605100"
+    );
+    assert!(
+        make(StatusCode::TOO_MANY_REQUESTS, &["0"])
+            .get("headers")
+            .is_none()
+    );
+    assert!(
+        make(StatusCode::TOO_MANY_REQUESTS, &["605101"])
+            .get("headers")
+            .is_none()
+    );
+    assert!(
+        make(StatusCode::TOO_MANY_REQUESTS, &["12", "34"])
+            .get("headers")
+            .is_none()
+    );
+    assert!(
+        make(StatusCode::BAD_GATEWAY, &["12"])
+            .get("headers")
+            .is_none()
+    );
+    assert!(
+        make(
+            StatusCode::TOO_MANY_REQUESTS,
+            &["Wed, 21 Oct 2026 07:28:00 GMT"]
+        )
+        .get("headers")
+        .is_none()
+    );
+}
+
+#[test]
+fn normalize_ws_responses_input_borrows_arrays_without_cloning() {
+    let arr = serde_json::json!([{ "type": "message", "role": "user", "content": "hi" }]);
+    let norm = normalize_ws_responses_input(Some(&arr));
+    assert!(matches!(norm, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(norm.len(), 1);
+    let txt = serde_json::json!("hello");
+    let norm_txt = normalize_ws_responses_input(Some(&txt));
+    assert!(matches!(norm_txt, std::borrow::Cow::Owned(_)));
+    assert_eq!(norm_txt.len(), 1);
 }

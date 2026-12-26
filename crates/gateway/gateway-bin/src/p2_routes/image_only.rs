@@ -1,5 +1,5 @@
 //! Dedicated credentials terminate here for all four HTTP dialects.
-mod delivery;
+pub(super) mod delivery;
 mod settlement;
 
 use super::{
@@ -19,6 +19,7 @@ use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, HeaderValue, header, request::Parts};
 use axum::response::{IntoResponse, Response};
 use gateway_ir::{ImageModelSpec, ImageOperation, ImageProvider, WireProtocol};
+use gateway_platform::codex_oauth::CodexKeyScope;
 use gateway_store::{ApiKeyAuthRecord, IMAGE_ALL_RESOURCES, VmRuntimeRecord};
 use gateway_upstream::{CodexBodyStream, LeaseGuard};
 use serde_json::{Value, json};
@@ -87,12 +88,17 @@ impl ImageRequest {
             return Err(error(400, "image_stream_unsupported"));
         }
         let include_usage = body["stream_options"]["include_usage"] == true;
+        let animation = !bridge && model.provider == ImageProvider::Openai;
         for (name, v) in body.as_object().ok_or_else(invalid)? {
             let valid = match name.as_str() {
                 "model" | "n" | "stream" => true,
                 "size" | "quality" | "background" | "output_format" | "moderation"
                 | "input_fidelity" => v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 64),
                 "output_compression" => v.as_u64().is_some_and(|n| n <= 100),
+                "frame_count" => animation && v.as_u64().is_some_and(|n| (1..=60).contains(&n)),
+                "frame_duration_ms" => {
+                    animation && v.as_u64().is_some_and(|n| (1..=10_000).contains(&n))
+                }
                 "partial_images" => !bridge && stream && v.as_u64().is_some_and(|n| n <= 3),
                 "aspect_ratio" | "aspectRatio" => !bridge && v.is_string(),
                 "response_format" => !bridge && matches!(v.as_str(), Some("b64_json" | "url")),
@@ -235,8 +241,14 @@ impl ImageRequest {
             normalize_gemini_image_outbound_body(&mut self.body, self.model.id)
                 .map_err(|_| invalid())?;
         }
-        let (redacted, map) =
-            prepare_redacted_action_body(&dp.fleet_store.routing().raw, &mut self.body)?;
+        let routing = dp.fleet_store.routing_for_vendor(
+            dp.fleet_store.routing(),
+            if google { "google" } else { "openai" },
+        );
+        let (redacted, map) = prepare_redacted_action_body(&routing.raw, &mut self.body)?;
+        if !google && let Some(scope) = CodexKeyScope::from_routing(&routing.raw, key.id.as_str()) {
+            scope.body(&mut self.body);
+        }
         let pool = acquire.origin_pool_id.clone();
         let selected = dp
             .engine
@@ -315,7 +327,15 @@ impl ImageRequest {
             );
             dp.failover
                 .gemini_client()
-                .dispatch_images(vm.as_deref(), self.kind, &self.body, &headers, first, idle)
+                .dispatch_images(
+                    vm.as_deref(),
+                    self.kind,
+                    &self.body,
+                    &headers,
+                    first,
+                    idle,
+                    node.gemini_binding.as_deref(),
+                )
                 .await
                 .map(|r| (r.status, r.headers, r.body))
         } else {
@@ -328,7 +348,13 @@ impl ImageRequest {
                 .as_deref()
                 .ok_or_else(|| ImageRouteError::Unavailable.into_response())?;
             let generation = resolve_codex_env_generation(dp, vm).await;
-            let headers = build_sanitized_codex_op_headers(&parts.headers, false, &vm.vm_id);
+            let headers = build_sanitized_codex_op_headers(
+                &parts.headers,
+                false,
+                gateway_proto::is_codex_workspace_privacy_enabled(&routing.raw),
+                &vm.vm_id,
+                CodexKeyScope::from_routing(&routing.raw, key.id.as_str()),
+            );
             dp.failover
                 .codex_client()
                 .dispatch_account_op(
@@ -349,6 +375,16 @@ impl ImageRequest {
         };
         let (status, headers, body) = upstream.map_err(|err| {
             bill.row.upstream_status = Some(i32::from(err.http_status()));
+            // Dedicated image grants cannot reselect after releasing this lease.
+            if let gateway_upstream::GatewayError::Blocked {
+                http_status: 503,
+                code,
+                ..
+            } = &err
+                && gateway_upstream::is_host_block(code)
+            {
+                return super::images::gemini_host_error(self.protocol, code);
+            }
             error(err.http_status(), "image_upstream_failed")
         })?;
         bill.row.upstream_status = Some(i32::from(status.as_u16()));
@@ -367,7 +403,10 @@ impl ImageRequest {
                 "image_upstream_failed",
             ));
         }
-        let (data, boundaries) = if self.stream && !self.bridge {
+        let (data, boundaries) = if self.stream
+            && !self.bridge
+            && !delivery::media_type(&headers).eq_ignore_ascii_case("application/json")
+        {
             let reader = delivery::EventReader::new(body, &headers);
             if bill.quote.rates.is_none() {
                 return delivery::stream_fixed(reader, bill, connection, deadline, lease).await;
@@ -389,7 +428,7 @@ impl ImageRequest {
             self.render(payload, count)?
         };
         bill.check_budget(boundaries.len() as u32)?;
-        lease.commit();
+        lease.commit_images(boundaries.len() as u32);
         lease.release_ok(None, None, None);
         let bytes = bill.track(&connection, data, boundaries, deadline);
         let mut response = Response::new(Body::from(bytes));
@@ -427,6 +466,8 @@ impl ImageRequest {
                 self.include_usage,
             )
             .map_err(|_| broken())?
+        } else if self.stream {
+            return delivery::render_json_stream(payload, self.kind);
         } else {
             ImageBridgeRendered::Json(payload)
         };

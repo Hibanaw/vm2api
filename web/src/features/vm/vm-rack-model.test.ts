@@ -1,6 +1,6 @@
 import type { Vm } from '@/types/panel-vm'
 import { describe, expect, it } from 'vitest'
-import { bladeState, vmWindows } from './vm-rack-model'
+import { vmListState, vmWindows } from './vm-rack-model'
 import { windowTiming } from './window-timing'
 
 function vm(over: Partial<Vm> = {}): Vm {
@@ -95,7 +95,7 @@ describe('Codex custom 24h window (#1744)', () => {
         windowMinutes: 1440,
       },
     ])
-    expect(bladeState(slot)).toBe('live')
+    expect(vmListState(slot)).toBe('normal')
     const timing = windowTiming(rows[0], now)
     expect(timing.elapsedPct).toBeCloseTo(50, 5)
   })

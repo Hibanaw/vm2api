@@ -540,9 +540,6 @@ pub(super) async fn c4_remote_image_materialization_validates_png_dimensions_and
         "gemini": {
             "waf_sanitizer": {
                 "enabled": false
-            },
-            "acp_spec": {
-                "escape_slash_in_acp": "cli_leading"
             }
         }
     });
@@ -557,10 +554,6 @@ pub(super) async fn c4_remote_image_materialization_validates_png_dimensions_and
         Some("Always follow safety rules.")
     );
     assert!(!waf_cfg.waf_enabled);
-    assert_eq!(
-        waf_cfg.escape_slashes,
-        gateway_sanitize::gemini_waf::SlashEscapeMode::CliLeading
-    );
     assert_eq!(waf_cfg.system_prompt_rules.len(), 1);
 }
 
@@ -655,37 +648,6 @@ pub(super) fn wave3_gemini_cross_pool_routing_and_nano_banana_2() {
             "expected {model} to route to ModelFamily::Gemini"
         );
     }
-}
-
-pub(super) fn wave3_enabled_platforms_api_direct_symmetry() {
-    use gateway_ir::{TargetChannel, WireProtocol};
-
-    // `PLATFORMS=anthropic,gemini` (without explicit `,api`) MUST automatically own
-    // `ApiDirect(Anthropic)` and `ApiDirect(Gemini)` while delegating `CodexOAuth` & `ApiDirect(OpenAi*)`!
-    let p = EnabledTargetPlatforms {
-        anthropic: true,
-        codex: false,
-        gemini: true,
-        api: false,
-    };
-    assert!(p.allows_target_channel(TargetChannel::CcNativeCrag));
-    assert!(p.allows_target_channel(TargetChannel::GeminiCrag));
-    assert!(p.allows_target_channel(TargetChannel::ApiDirect(WireProtocol::Anthropic)));
-    assert!(p.allows_target_channel(TargetChannel::ApiDirect(WireProtocol::Gemini)));
-    assert!(!p.allows_target_channel(TargetChannel::CodexOAuth));
-    assert!(!p.allows_target_channel(TargetChannel::ApiDirect(WireProtocol::OpenAiChat)));
-    assert!(!p.allows_target_channel(TargetChannel::ApiDirect(WireProtocol::OpenAiResponses)));
-
-    let api_only = EnabledTargetPlatforms {
-        anthropic: false,
-        codex: false,
-        gemini: false,
-        api: true,
-    };
-    assert!(!api_only.allows_target_channel(TargetChannel::CcNativeCrag));
-    assert!(api_only.allows_target_channel(TargetChannel::ApiDirect(WireProtocol::Anthropic)));
-    assert!(api_only.allows_target_channel(TargetChannel::ApiDirect(WireProtocol::OpenAiChat)));
-    assert!(api_only.allows_target_channel(TargetChannel::ApiDirect(WireProtocol::Gemini)));
 }
 
 pub(super) async fn unified_enforces_pool_header_acl_group_type_resource_pins_and_api_category_isolation()
@@ -934,7 +896,6 @@ pub(super) async fn unified_enforces_pool_header_acl_group_type_resource_pins_an
             api_key: api_only_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -962,7 +923,6 @@ pub(super) async fn unified_enforces_pool_header_acl_group_type_resource_pins_an
             api_key: master_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -990,11 +950,10 @@ pub(super) async fn unified_enforces_pool_header_acl_group_type_resource_pins_an
             method: "POST".to_owned(),
             path: "/v1/messages".to_owned(),
             headers: HeaderMap::new(),
-            raw_body: msg_body,
+            raw_body: msg_body.clone(),
             api_key: openai_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1024,7 +983,6 @@ pub(super) async fn unified_enforces_pool_header_acl_group_type_resource_pins_an
             api_key: openai_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1058,7 +1016,6 @@ pub(super) async fn unified_enforces_pool_header_acl_group_type_resource_pins_an
             api_key: openai_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1096,7 +1053,6 @@ pub(super) async fn unified_enforces_pool_header_acl_group_type_resource_pins_an
             api_key: vm_only_resource,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await;
     let Err(GatewayError::Schedule(scheduler_proto::ScheduleError::PoolExhausted {
@@ -1120,6 +1076,120 @@ pub(super) async fn unified_enforces_pool_header_acl_group_type_resource_pins_an
         engine.health().active_leases,
         0,
         "must never acquire a lease on gemini_env:gem1"
+    );
+
+    let mut scoped = ApiKeyAuthRecord {
+        id: "key_scope".into(),
+        role: "admin".into(),
+        rate_multiplier: 1.0,
+        tier_policy: Some(json!({"access_mode":"scoped", "platforms":["anthropic","google"]})),
+        ..Default::default()
+    };
+    let mut config = engine.config_snapshot().raw.clone();
+    let route_ids = |key: &ApiKeyAuthRecord, snap: &ConfigSnapshot| {
+        key.resource_routes(snap, None, None, false)
+            .into_iter()
+            .flat_map(|route| route.node_keys)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        route_ids(&scoped, &config),
+        ["claude_vm:vm1", "gemini_env:gem1"]
+    );
+    config.nodes.push(mk_node(
+        "claude_vm:new",
+        NodeType::ClaudeVm,
+        "new",
+        Provider::Anthropic,
+    ));
+    config
+        .pools
+        .iter_mut()
+        .find(|p| p.id == "__virtual_claude__")
+        .unwrap()
+        .members
+        .push(mk_member("claude_vm:new", NodeType::ClaudeVm, "new"));
+    assert!(
+        route_ids(&scoped, &config)
+            .iter()
+            .any(|id| id == "claude_vm:new")
+    );
+    config.nodes.last_mut().unwrap().owner_id = Some("foreign".into());
+    assert_eq!(route_ids(&scoped, &config).len(), 2);
+    scoped.allowed_pool_ids = vec!["pool_vip".into()];
+    assert_eq!(
+        route_ids(&scoped, &config),
+        ["claude_vm:vm1", "gemini_env:gem1", "api_endpoint:ep_vip"]
+    );
+    let routes = scoped.resource_routes(&config, None, Some(ModelFamily::Claude), false);
+    let (origin_pool_id, api_key_scope) =
+        scoped.resource_scheduler_scope(routes, Default::default());
+    let mut explain = scheduler_proto::AcquireRequest {
+        origin_pool_id,
+        api_key_scope,
+        model_family: ModelFamily::Claude,
+        model: "claude-sonnet-4-6".into(),
+        protocol: "anthropic".into(),
+        no_queue: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        engine
+            .explain(explain.clone())
+            .await
+            .unwrap()
+            .selected_node
+            .unwrap()
+            .node_key,
+        "claude_vm:vm1"
+    );
+    explain.exclude_nodes.push("claude_vm:vm1".into());
+    assert_eq!(
+        engine
+            .explain(explain)
+            .await
+            .unwrap()
+            .selected_node
+            .unwrap()
+            .node_key,
+        "api_endpoint:ep_vip"
+    );
+    let request = |key: ApiKeyAuthRecord, id: &str, headers| UnifiedRequestContext {
+        request_id: id.into(),
+        endpoint_kind: InboundEndpointKind::AnthropicMessages,
+        method: "POST".into(),
+        path: "/v1/messages".into(),
+        headers,
+        raw_body: msg_body.clone(),
+        api_key: key,
+        client_ip: None,
+        device_id: None,
+    };
+    scoped.tier_policy.as_mut().unwrap()["default_pool_id"] = json!("pool_vip");
+    let result = runner
+        .execute_unified(request(scoped.clone(), "scope_priority", HeaderMap::new()))
+        .await
+        .unwrap();
+    assert!(matches!(result, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK));
+    assert_eq!(hits.lock().unwrap().last().unwrap(), "ep_vip");
+    scoped.allowed_pool_ids.clear();
+    let mut forged = HeaderMap::new();
+    forged.insert("x-vm2api-pool", HeaderValue::from_static("pool_vip"));
+    let denied = runner
+        .execute_unified(request(scoped.clone(), "scope_denied", forged))
+        .await
+        .unwrap();
+    assert!(
+        matches!(denied,UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::FORBIDDEN)
+    );
+    scoped.tier_policy.as_mut().unwrap()["platforms"] = json!([]);
+    assert!(route_ids(&scoped, &config).is_empty());
+    let denied = runner
+        .execute_unified(request(scoped, "scope_empty", HeaderMap::new()))
+        .await
+        .unwrap();
+    assert!(
+        matches!(denied,UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::FORBIDDEN)
     );
 
     ep1_srv.abort();
@@ -1402,7 +1472,6 @@ pub(super) async fn execute_unified_wires_exit_id_to_suppress_shared_proxy_poiso
                 },
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await;
 
@@ -1975,7 +2044,6 @@ pub(super) async fn unified_cross_platform_group_type_and_strict_pool_isolation_
         api_key,
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
 
     // 1. PH24 exact repro: `group_type="gemini"` calling `/v1/responses` (`gpt-6.3-astra`),
@@ -2220,6 +2288,39 @@ pub(super) async fn unified_cross_platform_group_type_and_strict_pool_isolation_
     };
     assert_eq!(resp_strict_oai_ok.status, StatusCode::OK);
     assert_eq!(ep_oai_hits.load(Ordering::SeqCst), 1);
+
+    let mut union = ApiKeyAuthRecord {
+        id: "union".into(),
+        allowed_pool_ids: vec!["pool_gemini_only".into(), "pool_openai_only".into()],
+        tier_policy: Some(
+            json!({"access_mode":"scoped","platforms":["anthropic"], "default_pool_id":"pool_gemini_only"}),
+        ),
+        ..Default::default()
+    };
+    let snapshot = engine.config_snapshot();
+    assert_eq!(
+        union.resource_routes(&snapshot.raw, None, Some(ModelFamily::Claude), false)[0].pool_id,
+        "__virtual_claude__"
+    );
+    assert_eq!(
+        union.resource_routes(&snapshot.raw, None, Some(ModelFamily::Gemini), false)[0].pool_id,
+        "pool_gemini_only"
+    );
+    union.tier_policy.as_mut().unwrap()["platforms"] = json!([]);
+    let routed = runner
+        .execute_unified(make_ctx(
+            "union_second_pool",
+            InboundEndpointKind::OpenAiResponsesHttp,
+            "/v1/responses",
+            responses_gpt.clone(),
+            union,
+        ))
+        .await
+        .unwrap();
+    assert!(
+        matches!(routed, UnifiedExecutionOutcome::Immediate(resp) if resp.status == StatusCode::OK)
+    );
+    assert_eq!(ep_oai_hits.load(Ordering::SeqCst), 2);
 
     let out_strict_oai_cc = runner
         .execute_unified(make_ctx(

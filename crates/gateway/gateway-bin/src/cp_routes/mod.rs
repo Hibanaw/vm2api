@@ -7,8 +7,12 @@
 
 pub mod api_endpoints;
 pub mod artifacts;
+mod codex_batch;
 pub mod codex_catalog;
 pub mod codex_cred_runtime;
+mod codex_media;
+pub mod codex_siwc;
+mod codex_sound;
 pub mod codex_video;
 pub mod inference_extra;
 pub mod integration_v1;
@@ -63,6 +67,7 @@ pub struct CpRoutesState {
     pub desktop: Option<Arc<vm2_hostports::desktop::SlotDesktop>>,
     pub handover: Arc<HandoverCoordinator>,
     pub cooldown_revalidator: Arc<CodexCooldownRevalidator>,
+    pub supplier_tags: Arc<vm2_hostports::stores::SupplierTagStore>,
     pub slots_list_cache: Option<Arc<OnceLock<Arc<vm2_panel::handlers::slots::cache::ListCache>>>>,
 }
 

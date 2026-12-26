@@ -504,18 +504,6 @@ pub enum SealedBlob {
     },
 }
 
-impl SealedBlob {
-    pub fn vendor_proto(&self) -> VendorProto {
-        match self {
-            Self::AnthropicRedactedThinking { .. } => VendorProto::Anthropic,
-            Self::ResponsesEncryptedContent { .. } | Self::ResponsesCallbackItemAdded { .. } => {
-                VendorProto::OpenAiResponses
-            }
-            Self::Opaque { proto, .. } => *proto,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaKind {
@@ -552,6 +540,48 @@ pub fn is_sediment_uri_str(url: &str) -> bool {
     trimmed
         .get(..11)
         .is_some_and(|p| p.eq_ignore_ascii_case("sediment://"))
+}
+
+/// The ownership check and action redaction must agree on which strings load files.
+/// Arrays inherit the enclosing field's key and scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodexFileScope {
+    Body,
+    Content,
+    Prompt,
+    Mention,
+}
+
+impl CodexFileScope {
+    pub fn field(self, key: &str, past_search: bool) -> Self {
+        match self {
+            Self::Body => match key {
+                "metadata" | "client_metadata" => Self::Mention,
+                "prompt" => Self::Prompt,
+                _ => Self::Content,
+            },
+            Self::Content => match key {
+                "parameters" | "input_schema" | "schema" | "arguments" | "input"
+                | "annotations" => Self::Mention,
+                "results" if past_search => Self::Mention,
+                _ => Self::Content,
+            },
+            // Prompt variable names are caller-chosen. None may be skipped.
+            Self::Prompt | Self::Mention => self,
+        }
+    }
+
+    pub fn references_file(self, key: &str, raw: &str) -> bool {
+        if !matches!(self, Self::Content | Self::Prompt) {
+            return false;
+        }
+        match key {
+            "file_id" | "file_ids" => !raw.trim().is_empty(),
+            "text" | "content" | "output" | "input" | "prompt" | "instructions" | "description"
+            | "stdout" | "stderr" => false,
+            _ => is_sediment_uri_str(raw),
+        }
+    }
 }
 
 impl MediaSource {
@@ -830,11 +860,6 @@ pub fn is_pure_pasted_content_block(text: &str) -> bool {
     PASTED_CONTENT_PAIR_RE
         .find(trimmed)
         .is_some_and(|m| m.start() == 0 && m.end() == trimmed.len())
-}
-
-/// Checks if `text` contains one or more `<pasted_content id="xxxx">` spans.
-pub fn contains_pasted_content_span(text: &str) -> bool {
-    text.contains("<pasted_content") && PASTED_CONTENT_PAIR_RE.is_match(text)
 }
 
 /// Single linear conversation element in [`NormalizedFlatRequest::items`].

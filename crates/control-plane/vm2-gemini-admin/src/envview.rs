@@ -4,17 +4,14 @@
 use crate::collab::{EnvCatalog, ProfileSanitizer, ProxyPoolView, SchedulerView};
 use crate::error::PanelError;
 use crate::inventory::normalize_owner_id;
-use crate::jsv::{self, date_parse, num_or0, number, safe_int, to_js_string, trim, truthy};
+use crate::jsv::{self, num_or0, number, safe_int, to_js_string, trim, truthy};
 use crate::panel::valid_id;
 use crate::prefs::{
     normalize_subscription_account_key, resolve_effective_subscription_expiry,
     resolve_effective_telemetry, safe_google_appeal_url, safe_google_validation_url,
     summarize_auto_stop,
 };
-use crate::view::{
-    account_view, confirmed_check_ban_reason, crag_license_view, gemini_email_of, items,
-    last_inference_view, model_name, text,
-};
+use crate::view::{account_view, crag_license_view, gemini_email_of, items, model_name, text};
 use regex::Regex;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -55,6 +52,37 @@ mod tests {
     }
 
     #[test]
+    fn unbound_disabled_environment_still_checks_host_and_expected_ids() {
+        let mut opts = EnvViewInput::bare(&ViewDefaults, &ViewDefaults, 0);
+        opts.live_node = json!({
+            "schedulable": true,
+            "health_verdict": {"gemini": {"status": "reauth_required"}}
+        });
+        let mut env = json!({"id":"env-01", "auth_state":"disabled", "proxy_id":null});
+        let view = environment_view(&env, &opts).unwrap();
+        assert_eq!(view["auth_state"], "disabled");
+        assert_eq!(view["schedulable"], false);
+        assert_eq!(view["proxy_ready"], false);
+        for invalid in [
+            json!({"id":"env-01", "auth_state":"authorized", "proxy_id":null}),
+            json!({"id":"env-01", "auth_state":"authorized"}),
+            json!({"id":"bad id", "auth_state":"disabled", "proxy_id":null}),
+            json!({"id":"env-01", "auth_state":"unknown", "proxy_id":"px-1"}),
+            json!({"id":"env-01", "auth_state":"disabled", "proxy_id":"bad id"}),
+            json!({"id":"env-01", "auth_state":"disabled", "proxy_id":false}),
+        ] {
+            assert_eq!(
+                environment_view(&invalid, &opts),
+                Err(PanelError::protocol())
+            );
+        }
+        opts.proxy_id = Some("px-1");
+        assert_eq!(environment_view(&env, &opts), Err(PanelError::protocol()));
+        env["proxy_id"] = json!("px-2");
+        assert_eq!(environment_view(&env, &opts), Err(PanelError::protocol()));
+    }
+
+    #[test]
     fn lifetime_usage_prefers_current_lifecycle_then_archive_then_retained_logs() {
         let env = json!({"id": "env-01", "proxy_id": "proxy-01", "auth_state": "authorized"});
         let archive = [
@@ -77,7 +105,7 @@ mod tests {
         opts.usage = retained.clone();
         for (lifecycle, expected) in [
             (
-                json!({"credential_key": "gemini:credential", "total_cost": 3, "total_tokens": 30, "requests": 5}),
+                json!({"credential_key": "gemini:credential", "total_cost": 6, "actual_cost": 3, "total_tokens": 30, "requests": 5}),
                 json!({"cost": 3, "tokens": 30, "requests": 5}),
             ),
             (
@@ -99,6 +127,22 @@ mod tests {
                 expected
             );
         }
+        // The environment changed tenants: neither archive nor retained logs are the new one's.
+        opts.billing_restarted = true;
+        for (lifecycle, expected) in [
+            (Value::Null, json!({"cost": 0, "tokens": 0, "requests": 0})),
+            (
+                json!({"credential_key": "gemini:credential", "total_cost": 1, "total_tokens": 10, "requests": 2}),
+                json!({"cost": 1, "tokens": 10, "requests": 2}),
+            ),
+        ] {
+            opts.credential_lifecycle = Some(lifecycle);
+            assert_eq!(
+                environment_view(&env, &opts).unwrap()["lifetime_usage"],
+                expected
+            );
+        }
+        opts.billing_restarted = false;
         opts.lifetime_accounts = None;
         opts.credential_lifecycle = Some(json!({}));
         assert_eq!(
@@ -200,26 +244,62 @@ mod tests {
             }
         });
         let mut opts = EnvViewInput::bare(&ViewDefaults, &ViewDefaults, 1_765_944_000_000);
-        opts.live_unschedulable = json!({
-            "reason": "verification_required",
-            "permanent": false,
-            "upstream_reason": "VALIDATION_REQUIRED",
-            "validation_url": verify_url,
-            "at": 1_765_943_000_000_i64
+        opts.live_node = json!({"schedulable":false,"health_verdict":{"gemini":{"status":"restricted","reason":"VALIDATION_REQUIRED","action_url":verify_url}}});
+        let view = environment_view(&env, &opts).unwrap();
+        assert_eq!(view["google_account_status"], "restricted");
+        assert_eq!(view["unschedulable_reason"], "VALIDATION_REQUIRED");
+        assert_eq!(view["validation_url"], json!(verify_url));
+        assert_eq!(view["schedulable"], false);
+    }
+
+    #[test]
+    fn gemini_envview_preserves_banned_and_verify_from_health_verdict_credential() {
+        let env = json!({
+            "id": "gemini-ban-1",
+            "proxy_id": "proxy-01",
+            "auth_state": "authorized",
+            "auth_method": "oauth",
+            "models_discovered": true,
+            "models": ["gemini-2.5-pro"]
+        });
+        let mut opts = EnvViewInput::bare(&ViewDefaults, &ViewDefaults, 1_765_944_000_000);
+        opts.live_node = json!({
+            "schedulable": false,
+            "availability_state": "unavailable",
+            "unschedulable_reason": "permanent_ban",
+            "health_verdict": {
+                "credential": { "kind": "banned" },
+                "gemini": { "status": "reauth_required", "reason": "reauth_required" }
+            }
         });
         let view = environment_view(&env, &opts).unwrap();
+        assert_eq!(view["google_account_status"], "banned");
+        assert_eq!(view["status"], "banned");
+        assert_eq!(view["unschedulable_reason"], "permanent_ban");
+        assert_eq!(view["schedule_disabled_reason"], "permanent_ban");
+        assert_eq!(view["unavailable_reasons"], json!(["permanent_ban"]));
+        assert_eq!(view["schedulable"], false);
+
+        opts.live_node = json!({
+            "schedulable": false,
+            "availability_state": "unavailable",
+            "unschedulable_reason": "verification_required",
+            "health_verdict": {
+                "credential": { "kind": "needs_user_action", "action": "verify_account" },
+                "gemini": { "status": "reauth_required", "reason": "reauth_required" }
+            }
+        });
+        let verify_view = environment_view(&env, &opts).unwrap();
         assert_eq!(
-            view["google_account_status"],
-            json!("verification_required")
+            verify_view["google_account_status"],
+            "verification_required"
         );
-        assert_eq!(view["validation_url"], json!(verify_url));
-        assert_eq!(view["unschedulable"]["validation_url"], json!(verify_url));
-        assert!(view["unschedulable"].get("permanent").is_none());
+        assert_eq!(verify_view["status"], "verification_required");
+        assert_eq!(verify_view["unschedulable_reason"], "verification_required");
         assert_eq!(
-            view["account"]["eligibility"],
-            json!("verification_required")
+            verify_view["unavailable_reasons"],
+            json!(["verification_required"])
         );
-        assert_eq!(view["account"]["validation_url"], json!(verify_url));
     }
 
     #[test]
@@ -694,6 +774,7 @@ pub struct EnvViewInput<'a> {
     pub usage: Value,
     pub inflight: Option<Value>,
     pub scheduler: Option<&'a dyn SchedulerView>,
+    pub reset_priority: Option<bool>,
     pub now_ms: i64,
     pub slot_pref: Option<Value>,
     pub global_config: Option<Value>,
@@ -705,6 +786,8 @@ pub struct EnvViewInput<'a> {
     pub supplier_tag: Option<Value>,
     pub slot_identity: Option<Value>,
     pub credential_lifecycle: Option<Value>,
+    /// Only the current lifecycle counts ([`crate::collab::SlotSync::billing_restarted`]).
+    pub billing_restarted: bool,
     pub credential_aggregate: Option<Value>,
     pub credential_history: Option<Value>,
     pub lifetime_accounts: Option<&'a [(String, Value)]>,
@@ -729,6 +812,7 @@ impl<'a> EnvViewInput<'a> {
             usage: Value::Null,
             inflight: None,
             scheduler: None,
+            reset_priority: None,
             now_ms,
             slot_pref: None,
             global_config: None,
@@ -739,6 +823,7 @@ impl<'a> EnvViewInput<'a> {
             supplier_tag: None,
             slot_identity: None,
             credential_lifecycle: None,
+            billing_restarted: false,
             credential_aggregate: None,
             credential_history: None,
             lifetime_accounts: None,
@@ -768,55 +853,37 @@ fn or<'v>(a: Option<&'v Value>, b: Option<&'v Value>) -> Option<&'v Value> {
     }
 }
 
-/// `a ?? b`.
-fn nn<'v>(a: Option<&'v Value>, b: Option<&'v Value>) -> Option<&'v Value> {
-    jsv::coalesce(a, b)
-}
-
-fn string_of(v: Option<&Value>) -> String {
-    match v {
-        None | Some(Value::Null) => String::new(),
-        Some(x) => to_js_string(x),
-    }
-}
-
 /// `environmentView(value, opts)`.
 pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, PanelError> {
     let id = value
         .get("id")
         .and_then(Value::as_str)
         .filter(|s| valid_id(s));
-    let proxy_id = value
-        .get("proxy_id")
-        .and_then(Value::as_str)
-        .filter(|s| valid_id(s));
     let auth_state = value
         .get("auth_state")
         .and_then(Value::as_str)
         .filter(|s| STATES.contains(s));
-    let (Some(id), Some(proxy_id), Some(auth_state)) = (id, proxy_id, auth_state) else {
+    let (Some(id), Some(auth_state)) = (id, auth_state) else {
         return Err(PanelError::protocol());
     };
-    if o.id.is_some_and(|want| want != id) || o.proxy_id.is_some_and(|want| want != proxy_id) {
+    // A disabled environment can outlive its proxy binding.
+    let proxy_id = match value.get("proxy_id") {
+        Some(Value::String(s)) if valid_id(s) => Some(s.as_str()),
+        None | Some(Value::Null) if auth_state == "disabled" => None,
+        _ => return Err(PanelError::protocol()),
+    };
+    if o.id.is_some_and(|want| want != id) || o.proxy_id.is_some_and(|want| Some(want) != proxy_id)
+    {
         return Err(PanelError::protocol());
     }
     let owner = normalize_owner_id(o.owner_user_id.as_deref());
-    let has_last_inference_key = value.get("last_inference").is_some();
-    let last_inference_set = !jsv::nullish(value.get("last_inference"));
     let completion = o.scheduler.filter(|s| s.has_completion_evidence());
-    let proxy_url = match o.proxy_pool {
-        Some(pool) if o.with_proxy_ready || last_inference_set || completion.is_some() => {
+    let proxy_url = match (o.proxy_pool, proxy_id) {
+        (Some(pool), Some(proxy_id)) if o.with_proxy_ready || completion.is_some() => {
             inventory_proxy_url(Some(pool), proxy_id, owner.as_deref())
         }
         _ => None,
     };
-    let matches_proxy = proxy_url.as_deref().is_some_and(|u| {
-        last_inference_set
-            && value
-                .get("last_inference_proxy_sha256")
-                .and_then(Value::as_str)
-                == Some(sha256_hex(u).as_str())
-    });
     let node_inflight = safe_int(o.inflight.as_ref()).filter(|n| *n >= 0);
     let host_active = safe_int(value.get("active_slots")).filter(|n| *n >= 0);
     let rust_inflight = if f(&o.live_node, "source").and_then(Value::as_str) == Some("rust-live") {
@@ -884,364 +951,19 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
         }),
         _ => None,
     };
-    let raw_account = account_view(value.get("account"));
-    let raw_account_v = raw_account.clone().unwrap_or(Value::Null);
-    let raw_last = if has_last_inference_key && matches_proxy {
-        last_inference_view(value.get("last_inference"))
-    } else {
-        None
-    };
-    let raw_last_v = raw_last.clone().unwrap_or(Value::Null);
-    let superseded = (|| {
-        let last = raw_last.as_ref()?;
-        if last.get("state").and_then(Value::as_str) != Some("completed") {
-            return None;
-        }
-        let finished = last
-            .get("finished_at")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())?;
-        let checked = raw_account_v
-            .get("checked_at")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .and_then(date_parse)?;
-        let finished = date_parse(finished)?;
-        Some(finished >= checked)
-    })()
-    .unwrap_or(false);
-    let pref_unsched = f(pref, "unschedulable").filter(|v| truthy(v));
-    let live_unsched = Some(&o.live_unschedulable).filter(|v| truthy(v));
-    let host_blocking = (|| {
-        if pref_unsched.is_some() || live_unsched.is_some() || auth_state != "authorized" {
-            return None;
-        }
-        let acc = raw_account.as_ref()?;
-        if superseded {
-            return None;
-        }
-        let elig = acc.get("eligibility").and_then(Value::as_str);
-        let status = acc
-            .get("http_status")
-            .cloned()
-            .filter(|v| !v.is_null())
-            .unwrap_or(Value::from(403));
-        if elig == Some("verification_required") {
-            let mut m = Map::new();
-            put(&mut m, "reason", "verification_required");
-            if let Some(d) = acc.get("error_message").filter(|v| truthy(v)) {
-                m.insert("detail".into(), d.clone());
-            }
-            m.insert(
-                "error_code".into(),
-                or(
-                    acc.get("error_code"),
-                    Some(&Value::from("gemini_account_verification_required")),
-                )
-                .cloned()
-                .unwrap_or(Value::Null),
-            );
-            m.insert(
-                "upstream_reason".into(),
-                or(
-                    acc.get("upstream_reason"),
-                    Some(&Value::from("VALIDATION_REQUIRED")),
-                )
-                .cloned()
-                .unwrap_or(Value::Null),
-            );
-            m.insert("upstream_status".into(), status);
-            if let Some(u) = acc.get("validation_url").filter(|v| truthy(v)) {
-                m.insert("validation_url".into(), u.clone());
-            }
-            return Some(Value::Object(m));
-        }
-        if elig == Some("ineligible") {
-            let ban = confirmed_check_ban_reason(value.get("account"))?;
-            let mut m = Map::new();
-            put(&mut m, "reason", ban);
-            if let Some(d) = acc.get("error_message").filter(|v| truthy(v)) {
-                m.insert("detail".into(), d.clone());
-            }
-            let default_code = if ban == "account_suspended" {
-                "gemini_account_suspended"
-            } else {
-                "gemini_account_ineligible"
-            };
-            m.insert(
-                "error_code".into(),
-                or(acc.get("error_code"), Some(&Value::from(default_code)))
-                    .cloned()
-                    .unwrap_or(Value::Null),
-            );
-            let default_reason = if ban == "account_tos_disabled" {
-                "TOS_VIOLATION"
-            } else {
-                "ACCOUNT_SUSPENDED"
-            };
-            m.insert(
-                "upstream_reason".into(),
-                or(
-                    acc.get("upstream_reason"),
-                    Some(&Value::from(default_reason)),
-                )
-                .cloned()
-                .unwrap_or(Value::Null),
-            );
-            m.insert("upstream_status".into(), status);
-            if let Some(u) = acc.get("appeal_url").filter(|v| truthy(v)) {
-                m.insert("appeal_url".into(), u.clone());
-            }
-            put(&mut m, "permanent", true);
-            return Some(Value::Object(m));
-        }
-        None
-    })();
-    let effective_unsched: Option<Value> = if let Some(u) = pref_unsched {
-        Some(u.clone())
-    } else if let Some(l) = live_unsched {
-        let mut m = Map::new();
-        m.insert(
-            "reason".into(),
-            or(
-                l.get("reason"),
-                Some(&Value::from("permanent_unschedulable")),
-            )
-            .cloned()
-            .unwrap_or(Value::Null),
-        );
-        if l.get("permanent") == Some(&Value::Bool(true)) {
-            put(&mut m, "permanent", true);
-        }
-        if let Some(u) = safe_google_validation_url(l.get("validation_url")) {
-            put(&mut m, "validation_url", u);
-        }
-        if let Some(u) = safe_google_appeal_url(or(l.get("appeal_url"), l.get("validation_url"))) {
-            put(&mut m, "appeal_url", u);
-        }
-        if let Some(r) = crate::prefs::normalize_google_upstream_reason(l.get("upstream_reason")) {
-            put(&mut m, "upstream_reason", r);
-        }
-        if let Some(d) = l
-            .get("detail")
-            .and_then(Value::as_str)
-            .map(trim)
-            .filter(|s| !s.is_empty())
-            .map(crate::onboarding::redact)
-            .filter(|s| !s.is_empty())
-        {
-            put(&mut m, "detail", d);
-        }
-        if let Some(at_ms) = safe_int(l.get("at")).filter(|n| *n > 0) {
-            if let Some(at_iso) = crate::jsv::iso(at_ms as f64) {
-                put(&mut m, "at", at_iso);
-            }
-        } else if let Some(at_str) = l.get("at").and_then(Value::as_str).map(trim)
-            && !at_str.is_empty()
-            && date_parse(at_str).is_some()
-        {
-            put(&mut m, "at", at_str.to_owned());
-        }
-        Some(Value::Object(m))
-    } else {
-        host_blocking
-    };
-    let live_verdict_action_url = f(&o.live_node, "health_verdict")
-        .and_then(|v| v.get("findings"))
-        .and_then(Value::as_array)
-        .and_then(|arr| {
-            arr.iter()
-                .find_map(|item| item.get("action_url").filter(|v| truthy(v)))
-        });
-    let mut eu = effective_unsched.clone().unwrap_or(Value::Null);
-    let unsched_reason = trim(&string_of(nn(
-        f(pref, "unschedulable_reason"),
-        f(&eu, "reason"),
-    )))
-    .to_lowercase();
-    let is_verification = unsched_reason == "verification_required"
-        || unsched_reason == "account_verification_required";
-    let is_banned = f(&eu, "permanent").is_some_and(truthy)
-        || matches!(
-            unsched_reason.as_str(),
-            "account_suspended"
-                | "account_tos_disabled"
-                | "permanent_ban"
-                | "tos_violation"
-                | "suspended"
-        );
+    let oauth_imported = value["oauth_imported"] == true && value["auth_method"] == "oauth";
     let sanitized_onboarding = crate::onboarding::sanitized(value.get("onboarding"));
-    let (onboarding_validation, onboarding_appeal) = sanitized_onboarding
-        .as_ref()
-        .filter(|ob| ob.get("status").and_then(Value::as_str) == Some("failed"))
-        .and_then(|ob| ob.get("steps"))
-        .and_then(Value::as_object)
-        .map(|steps| {
-            let mut v: Option<Value> = None;
-            let mut a: Option<Value> = None;
-            for step in steps.values() {
-                if step.get("status").and_then(Value::as_str) != Some("failed") {
-                    continue;
-                }
-                let code = step.get("error_code").and_then(Value::as_str);
-                if !matches!(
-                    code,
-                    Some(
-                        "gemini_account_verification_required"
-                            | "gemini_account_suspended"
-                            | "gemini_account_ineligible"
-                    )
-                ) {
-                    continue;
-                }
-                if v.is_none() {
-                    v = step.get("validation_url").filter(|u| truthy(u)).cloned();
-                }
-                if a.is_none() {
-                    a = step.get("appeal_url").filter(|u| truthy(u)).cloned();
-                }
-            }
-            (v, a)
-        })
-        .unwrap_or((None, None));
-    let effective_validation = safe_google_validation_url(or(
-        or(
-            or(
-                f(&eu, "validation_url"),
-                f(&o.live_unschedulable, "validation_url"),
-            ),
-            live_verdict_action_url,
-        ),
-        or(
-            or(
-                f(&raw_account_v, "validation_url"),
-                f(&raw_last_v, "validation_url"),
-            ),
-            onboarding_validation.as_ref(),
-        ),
-    ));
-    let effective_appeal = safe_google_appeal_url(or(
-        or(
-            or(
-                or(f(&eu, "appeal_url"), f(&o.live_unschedulable, "appeal_url")),
-                or(
-                    f(&raw_account_v, "appeal_url"),
-                    f(&raw_last_v, "appeal_url"),
-                ),
-            ),
-            onboarding_appeal.as_ref(),
-        ),
-        or(
-            or(
-                f(&eu, "validation_url"),
-                f(&o.live_unschedulable, "validation_url"),
-            ),
-            or(
-                or(live_verdict_action_url, f(&raw_account_v, "validation_url")),
-                onboarding_validation.as_ref(),
-            ),
-        ),
-    ));
-    if is_verification
-        && let Some(u) = &effective_validation
-        && let Value::Object(eu_map) = &mut eu
-        && !eu_map.get("validation_url").is_some_and(truthy)
-    {
-        put(eu_map, "validation_url", u.clone());
-    }
-    let merged_account = match &raw_account {
-        None => Value::Null,
-        Some(acc) => {
-            let mut m = acc.as_object().cloned().unwrap_or_default();
-            let detail = f(&eu, "detail").filter(|v| truthy(v));
-            let has_msg = acc.get("error_message").is_some_and(truthy);
-            if is_verification {
-                let elig_str = acc
-                    .get("eligibility")
-                    .and_then(Value::as_str)
-                    .map(trim)
-                    .unwrap_or("");
-                if elig_str.is_empty() || elig_str == "eligible" {
-                    m.insert("eligibility".into(), Value::from("verification_required"));
-                }
-                let reason = or(
-                    acc.get("upstream_reason"),
-                    Some(&Value::from("VALIDATION_REQUIRED")),
-                )
-                .cloned();
-                m.insert("upstream_reason".into(), reason.unwrap_or(Value::Null));
-                if let Some(u) = &effective_validation
-                    && !acc
-                        .get("validation_url")
-                        .is_some_and(|v| safe_google_validation_url(Some(v)).is_some())
-                {
-                    put(&mut m, "validation_url", u.clone());
-                }
-                if let Some(d) = detail
-                    && !has_msg
-                {
-                    m.insert("error_message".into(), d.clone());
-                }
-                if pref_unsched.is_some() || live_unsched.is_some() {
-                    let at_ms = safe_int(f(&eu, "at")).filter(|n| *n > 0).or_else(|| {
-                        f(&eu, "at")
-                            .and_then(Value::as_str)
-                            .and_then(date_parse)
-                            .map(|t| t as i64)
-                    });
-                    if let Some(at_ms) = at_ms
-                        && at_ms > 0
-                        && let Some(at_iso) = crate::jsv::iso(at_ms as f64)
-                    {
-                        let acc_checked_ms = acc
-                            .get("checked_at")
-                            .and_then(Value::as_str)
-                            .and_then(date_parse);
-                        if acc_checked_ms.is_none_or(|c| c < at_ms as f64) {
-                            put(&mut m, "checked_at", at_iso);
-                        }
-                    }
-                }
-            } else if is_banned {
-                let inferred = or(
-                    or(acc.get("upstream_reason"), f(&eu, "upstream_reason")),
-                    None,
-                )
-                .cloned()
-                .unwrap_or_else(|| {
-                    Value::from(
-                        if unsched_reason == "account_tos_disabled"
-                            || unsched_reason == "tos_violation"
-                        {
-                            "TOS_VIOLATION"
-                        } else {
-                            "ACCOUNT_SUSPENDED"
-                        },
-                    )
-                });
-                let elig_str = acc
-                    .get("eligibility")
-                    .and_then(Value::as_str)
-                    .map(trim)
-                    .unwrap_or("");
-                if elig_str.is_empty() || elig_str == "eligible" {
-                    m.insert("eligibility".into(), Value::from("ineligible"));
-                }
-                m.insert("upstream_reason".into(), inferred);
-                if let Some(u) = &effective_appeal
-                    && !acc.get("appeal_url").is_some_and(truthy)
-                {
-                    put(&mut m, "appeal_url", u.clone());
-                }
-                if let Some(d) = detail
-                    && !has_msg
-                {
-                    m.insert("error_message".into(), d.clone());
-                }
-            }
-            Value::Object(m)
-        }
+    let merged_account = account_view(value.get("account")).unwrap_or(Value::Null);
+    let live_node = &o.live_node;
+    // Retired: the environment stays viewable, but live verdicts about it mean nothing.
+    let retired = value.get("auth_method").and_then(Value::as_str) == Some("api_key");
+    let health = if retired {
+        &Value::Null
+    } else {
+        &live_node["health_verdict"]["gemini"]
     };
+    let effective_validation = safe_google_validation_url(health.get("action_url"));
+    let effective_appeal = safe_google_appeal_url(health.get("action_url"));
     let resolved_email = gemini_email_of(value).or_else(|| {
         o.slot_identity
             .as_ref()
@@ -1294,31 +1016,32 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     };
     let usage_totals = |row: &Value| {
         serde_json::json!({
-            "cost": number(num_or0(row.get("total_cost"))),
+            "cost": number(num_or0(row.get("actual_cost").or_else(|| row.get("total_cost")))),
             "tokens": number(num_or0(row.get("total_tokens"))),
             "requests": number(num_or0(row.get("requests"))),
         })
     };
     let archive_has_usage = archive_cost > 0.0 || archive_tokens > 0.0;
-    let lifetime_usage =
-        if lifecycle_set && (has_usage(&lc) || (!archive_has_usage && !has_usage(&o.usage))) {
-            Some(usage_totals(&lc))
-        } else if archive_has_usage {
-            let mut m = Map::new();
-            m.insert("cost".into(), number(archive_cost));
-            m.insert("tokens".into(), number(archive_tokens));
-            if let Some(requests) = f(&lc, "requests")
-                .filter(|requests| !requests.is_null())
-                .or_else(|| f(&o.usage, "requests").filter(|requests| !requests.is_null()))
-            {
-                m.insert("requests".into(), number(num_or0(Some(requests))));
-            }
-            Some(Value::Object(m))
-        } else if usage_set {
-            Some(usage_totals(&o.usage))
-        } else {
-            None
-        };
+    let lifetime_usage = if o.billing_restarted
+        || (lifecycle_set && (has_usage(&lc) || (!archive_has_usage && !has_usage(&o.usage))))
+    {
+        Some(usage_totals(&lc))
+    } else if archive_has_usage {
+        let mut m = Map::new();
+        m.insert("cost".into(), number(archive_cost));
+        m.insert("tokens".into(), number(archive_tokens));
+        if let Some(requests) = f(&lc, "requests")
+            .filter(|requests| !requests.is_null())
+            .or_else(|| f(&o.usage, "requests").filter(|requests| !requests.is_null()))
+        {
+            m.insert("requests".into(), number(num_or0(Some(requests))));
+        }
+        Some(Value::Object(m))
+    } else if usage_set {
+        Some(usage_totals(&o.usage))
+    } else {
+        None
+    };
     let current_account =
         normalize_subscription_account_key(gemini_email_of(value).map(Value::from).as_ref())
             .or_else(|| {
@@ -1332,190 +1055,79 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     let quota = o
         .catalog
         .quota_status(value.get("account"), &models.raw_enabled, o.now_ms);
-    let gate = crate::onboarding::gate(value);
-    let effective_schedulable = (o.slot_pref.is_none()
-        || f(pref, "schedulable") != Some(&Value::Bool(false)))
-        && effective_unsched.is_none()
-        && gate.is_none();
     let max_conc = parse_concurrency(value.get("max_concurrency"));
-    let live_node = &o.live_node;
     let effective_max_conc = resolve_effective_max_concurrency(value, live_node);
-    let mut unavailable: Vec<String> = Vec::new();
-    let add = |set: &mut Vec<String>, r: &str| {
-        if !set.iter().any(|x| x == r) {
-            set.push(r.to_owned());
-        }
-    };
-    if let Some(list) = f(live_node, "unavailable_reasons").and_then(Value::as_array) {
-        for r in list {
-            if truthy(r) {
-                add(&mut unavailable, &to_js_string(r));
-            }
-        }
-    }
     let operator_off =
         f(pref, "schedulable") == Some(&Value::Bool(false)) || auth_state == "disabled";
-    if operator_off {
-        add(&mut unavailable, "disabled");
-    }
-    if f(&o.live_unschedulable, "permanent").is_some_and(truthy)
-        || f(&eu, "permanent").is_some_and(truthy)
-    {
-        add(&mut unavailable, "permanent_ban");
-    }
-    if auth_state != "authorized" && auth_state != "disabled" {
-        add(&mut unavailable, "auth_dead");
-    }
-    let oauth_imported = value.get("oauth_imported") == Some(&Value::Bool(true))
-        && value.get("auth_method").and_then(Value::as_str) == Some("oauth");
-    if oauth_imported {
-        add(&mut unavailable, "auth_dead");
-    }
-    if effective_unsched.is_some() && !f(&eu, "permanent").is_some_and(truthy) {
-        let r = string_of(nn(f(pref, "unschedulable_reason"), f(&eu, "reason"))).to_lowercase();
-        static PERM: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new("permanent_ban|account_suspended|tos_disabled").expect("re")
-        });
-        static AUTH: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new("reauth|auth|credential|ineligible|verification|location").expect("re")
-        });
-        let class = if PERM.is_match(&r) {
-            "permanent_ban"
-        } else if AUTH.is_match(&r) {
-            "auth_dead"
-        } else if r.contains("proxy") {
-            "proxy_not_ready"
-        } else if r.contains("license") {
-            "license_invalid"
-        } else {
-            "hard_fault_cooldown"
-        };
-        add(&mut unavailable, class);
-    }
-    if o.with_proxy_ready && o.proxy_pool.is_some() && proxy_url.is_none() {
-        add(&mut unavailable, "proxy_not_ready");
-    }
-    if value
-        .get("crag_license")
-        .is_some_and(|l| truthy(l) && l.get("valid") == Some(&Value::Bool(false)))
-    {
-        add(&mut unavailable, "license_invalid");
-    }
-    if auth_state == "authorized"
-        && value.get("models_discovered") != Some(&Value::Bool(true))
-        && models.visible.is_empty()
-    {
-        add(&mut unavailable, "offline");
-    }
-    if let Some(g) = gate {
-        add(&mut unavailable, g);
-    }
-    let available = !(f(live_node, "availability_state").and_then(Value::as_str)
-        == Some("unavailable")
-        || !unavailable.is_empty());
-    let google_status = if is_verification {
-        "verification_required"
-    } else if is_banned {
-        "banned"
-    } else if available {
-        "online"
-    } else {
-        "unavailable"
+    let cred = &live_node["health_verdict"]["credential"];
+    let cred_kind = cred["kind"].as_str();
+    let cred_action = cred["action"].as_str();
+    let raw_google_status = health["status"].as_str().unwrap_or("initializing");
+    let google_status = match (cred_kind, cred_action) {
+        (Some("banned"), _) => "banned",
+        (Some("needs_user_action"), Some("verify_account")) => "verification_required",
+        _ => raw_google_status,
     };
-    let env_status = if is_verification {
-        "verification_required"
-    } else if is_banned {
-        "banned"
-    } else if google_status == "online" {
-        "ready"
-    } else if operator_off {
+    let available = !operator_off
+        && !retired
+        && live_node["schedulable"] == true
+        && live_node["availability_state"] != "unavailable";
+    let env_status = if operator_off || retired {
         "disabled"
-    } else if matches!(auth_state, "reauth_required" | "authorizing" | "unverified") {
-        auth_state
+    } else if available {
+        "ready"
     } else {
-        "unavailable"
+        google_status
     };
-    let pref_detail = f(pref, "unschedulable_detail").filter(|v| truthy(v));
-    let disabled_reason: Option<Value> = if is_verification {
-        Some(Value::from("需验证（403 VALIDATION_REQUIRED）"))
-    } else if unsched_reason == "account_tos_disabled" || unsched_reason == "tos_violation" {
-        Some(Value::from(
-            "Google 因违反服务条款已停用该账号的 Antigravity 服务（403 TOS_VIOLATION），请通过申诉链接提交复核或更换其他健康账号 (gemini_account_ineligible)",
-        ))
-    } else if is_banned {
-        Some(Value::from(
-            "Google 已停用或封禁该账号的 Antigravity 服务（403）",
-        ))
-    } else if effective_unsched.is_some() {
-        or(or(pref_detail, f(&eu, "detail")), f(&eu, "reason"))
-            .filter(|v| truthy(v))
-            .cloned()
-    } else {
-        None
-    };
-    let last_error: Option<Value> = (if effective_unsched.is_some() {
-        or(pref_detail, f(&eu, "detail"))
-    } else {
-        None
-    })
-    .filter(|v| truthy(v))
-    .or_else(|| f(&merged_account, "error_message").filter(|v| truthy(v)))
-    .or_else(|| f(&raw_last_v, "error_detail").filter(|v| truthy(v)))
-    .cloned();
     let restriction = &o.restriction;
-    let mut restrict: Vec<String> = Vec::new();
-    if available {
-        for r in attribute_gemini_saturation(
-            f(live_node, "restrict_reasons"),
-            inflight,
-            effective_max_conc,
-        ) {
-            if !r.is_empty() {
-                add(&mut restrict, &r);
-            }
-        }
-        if quota.get("state").and_then(Value::as_str) == Some("exhausted") {
-            add(&mut restrict, "quota_gate_reached");
-        }
-        if truthy(restriction) && !f(restriction, "permanent").is_some_and(truthy) {
-            let r = string_of(f(restriction, "reason").filter(|v| truthy(v))).to_lowercase();
-            add(
-                &mut restrict,
-                if r.contains("quota") {
-                    "quota_gate_reached"
-                } else {
-                    "rate_limited_429"
-                },
-            );
-        }
+    let mut restrict = attribute_gemini_saturation(
+        f(live_node, "restrict_reasons"),
+        inflight,
+        effective_max_conc,
+    );
+    if google_status == "restricted" {
+        restrict.push("model_test".to_owned());
     }
-    let restricted =
-        available && (f(live_node, "restricted").is_some_and(truthy) || !restrict.is_empty());
-    let schedule_state = if available {
-        "on"
-    } else if operator_off {
+    if health["groups"]
+        .as_array()
+        .is_some_and(|groups| !groups.is_empty())
+    {
+        restrict.push("quota_gate_reached".to_owned());
+    }
+    if retired {
+        restrict.clear();
+    }
+    let restricted = !retired && (!restrict.is_empty() || live_node["restricted"] == true);
+    let restriction_until = health["next_probe_at_ms"].clone();
+    let schedule_state = if operator_off {
         "off"
+    } else if available {
+        "on"
     } else {
         "unschedulable"
     };
-    let restriction_until: Value = match f(restriction, "until").filter(|v| !v.is_null()) {
-        Some(u) => u.clone(),
-        None => {
-            let live_until = jsv::to_number(f(live_node, "restriction_until_ms"));
-            if live_until > o.now_ms as f64 {
-                number(live_until)
-            } else {
-                match quota.get("reset_at").filter(|v| truthy(v)) {
-                    Some(r) => match date_parse(&to_js_string(r)) {
-                        Some(ms) if ms != 0.0 => number(ms),
-                        _ => Value::Null,
-                    },
-                    None => Value::Null,
-                }
-            }
-        }
+    let reason = retired
+        .then_some("api_key_retired")
+        .or(match (cred_kind, cred_action) {
+            (Some("banned"), _) => Some("permanent_ban"),
+            (Some("needs_user_action"), Some("verify_account")) => Some("verification_required"),
+            (Some("needs_user_action"), Some("change_location")) => Some("location_unsupported"),
+            (Some("suspected_ban"), _) => Some("ban_suspected"),
+            _ => None,
+        })
+        .or_else(|| health["reason"].as_str())
+        .or_else(|| health["runtime_fault"].as_str())
+        .or_else(|| live_node["unschedulable_reason"].as_str())
+        .unwrap_or(if operator_off {
+            "manual_off"
+        } else {
+            "model_test_pending"
+        });
+    let unavailable = if available {
+        vec![]
+    } else {
+        vec![reason.to_owned()]
     };
-
     let mut m = Map::new();
     put(&mut m, "id", id);
     put(&mut m, "main_pool", "google");
@@ -1544,7 +1156,7 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
             sub_source.map_or(Value::Null, Value::from),
         );
     }
-    if o.with_proxy_ready && o.proxy_pool.is_some() {
+    if proxy_id.is_none() || (o.with_proxy_ready && o.proxy_pool.is_some()) {
         put(&mut m, "proxy_ready", proxy_url.is_some());
     }
     let name = f(pref, "display_name")
@@ -1555,7 +1167,15 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     put(&mut m, "name", name);
     put(&mut m, "status", env_status);
     put(&mut m, "google_account_status", google_status);
-    put(&mut m, "auth_state", auth_state);
+    put(
+        &mut m,
+        "auth_state",
+        if auth_state != "disabled" && google_status == "reauth_required" {
+            "reauth_required"
+        } else {
+            auth_state
+        },
+    );
     put(
         &mut m,
         "auth_method",
@@ -1565,7 +1185,9 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
             "oauth"
         },
     );
-    put(&mut m, "schedulable", effective_schedulable);
+    put(&mut m, "schedulable", available);
+    put(&mut m, "operator_disabled", operator_off);
+    m.insert("account_health".into(), health.clone());
     put(
         &mut m,
         "availability_state",
@@ -1631,7 +1253,9 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     };
     let explicit_manual = pref_manual.or(env_manual);
     let is_manual_level = pref_mode == Some("manual") || explicit_manual.is_some();
-    let reset_priority = o.scheduler.is_none_or(|s| s.reset_priority());
+    let reset_priority = o
+        .reset_priority
+        .unwrap_or_else(|| o.scheduler.is_none_or(|s| s.reset_priority()));
     let resolved_schedule_level: i64 = if is_manual_level {
         explicit_manual.unwrap_or(5)
     } else if !reset_priority {
@@ -1675,30 +1299,14 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     if let Some(p) = sanitized_profile {
         put(&mut m, "computer_profile", p);
     }
-    if effective_unsched.is_some() {
-        m.insert("unschedulable".into(), eu.clone());
-        let reason = nn(f(pref, "unschedulable_reason"), f(&eu, "reason"))
-            .cloned()
-            .unwrap_or(Value::Null);
-        m.insert("unschedulable_reason".into(), reason.clone());
-        m.insert("schedule_disabled_reason".into(), reason);
-        if let Some(d) = disabled_reason {
-            m.insert("disabled_reason".into(), d);
-        }
-        if let Some(e) = last_error {
-            m.insert("last_error".into(), e);
-        }
-        if pref_detail.is_some() || f(&eu, "detail").is_some_and(truthy) {
-            let d = nn(f(pref, "unschedulable_detail"), f(&eu, "detail"))
-                .cloned()
-                .unwrap_or(Value::Null);
-            m.insert("unschedulable_detail".into(), d);
-        }
-        if f(pref, "unschedulable_at").is_some_and(truthy) || f(&eu, "at").is_some_and(truthy) {
-            let a = nn(f(pref, "unschedulable_at"), f(&eu, "at"))
-                .cloned()
-                .unwrap_or(Value::Null);
-            m.insert("unschedulable_at".into(), a);
+    if !available {
+        m.insert("unschedulable".into(), serde_json::json!({"reason":reason,"upstream_reason":health["reason"],"validation_url":effective_validation,"appeal_url":effective_appeal}));
+        for key in [
+            "unschedulable_reason",
+            "schedule_disabled_reason",
+            "disabled_reason",
+        ] {
+            put(&mut m, key, reason);
         }
     }
     m.insert(
@@ -1708,10 +1316,6 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     // Post-login onboarding (absent on environments authorized before it existed).
     if let Some(ob) = sanitized_onboarding {
         m.insert("onboarding".into(), ob);
-        m.insert(
-            "onboarding_gate".into(),
-            gate.map_or(Value::Null, Value::from),
-        );
     }
     if truthy(restriction) {
         m.insert("restriction".into(), restriction.clone());
@@ -1719,7 +1323,7 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     if truthy(&o.circuit) {
         m.insert("circuit".into(), o.circuit.clone());
     }
-    if let Some(hv) = f(live_node, "health_verdict").filter(|v| truthy(v)) {
+    if let Some(hv) = f(live_node, "health_verdict").filter(|v| truthy(v) && !retired) {
         m.insert("health_verdict".into(), hv.clone());
     }
     if let Some(hm) = f(live_node, "health_mode").filter(|v| truthy(v)) {
@@ -1754,8 +1358,25 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     if let Some(c) = max_conc {
         put(&mut m, "max_concurrency", c);
     }
+    for key in ["concurrency_override", "max_sessions_override"] {
+        if let Some(flag) = value.get(key).and_then(Value::as_bool) {
+            put(&mut m, key, flag);
+        }
+    }
+    if let Some(n) = safe_int(value.get("max_sessions")).filter(|n| (1..=256).contains(n)) {
+        put(&mut m, "max_sessions", n);
+    }
     if let Some(c) = effective_max_conc {
         put(&mut m, "effective_max_concurrency", c);
+    }
+    for key in [
+        "sticky_overflow",
+        "sticky_overflow_usable",
+        "sticky_overflow_limit",
+    ] {
+        if let Some(v) = live_node.get(key) {
+            put(&mut m, key, v.clone());
+        }
     }
     if let Some(a) = safe_int(value.get("active_slots")).filter(|n| *n >= 0) {
         put(&mut m, "active_slots", a);
@@ -1815,9 +1436,6 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
         "last_business_success".into(),
         evidence.filter(truthy).unwrap_or(Value::Null),
     );
-    if has_last_inference_key {
-        m.insert("last_inference".into(), raw_last_v.clone());
-    }
     if value.get("crag_license").is_some_and(truthy) {
         m.insert(
             "crag_license".into(),

@@ -125,6 +125,7 @@ impl RoutingFacts {
         self.tail_text_8kb = truncate_utf8_tail(raw, MAX_TAIL_TEXT_BYTES).to_owned();
     }
 
+    #[cfg(test)]
     /// Builder-style helper for setting bounded `tail_text_8kb`.
     pub fn with_tail_text(mut self, raw: &str) -> Self {
         self.set_tail_text_truncated(raw);
@@ -135,12 +136,6 @@ impl RoutingFacts {
     /// valid UTF-8 character boundary.
     pub fn set_system_preview_truncated(&mut self, raw: &str) {
         self.system_preview = truncate_utf8_head(raw, MAX_SYSTEM_PREVIEW_BYTES).to_owned();
-    }
-
-    /// Builder-style helper for setting bounded `system_preview`.
-    pub fn with_system_preview(mut self, raw: &str) -> Self {
-        self.set_system_preview_truncated(raw);
-        self
     }
 }
 

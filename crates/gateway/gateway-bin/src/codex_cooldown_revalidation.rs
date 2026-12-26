@@ -1,7 +1,5 @@
 //! `#4190` Codex quota cooldown out-of-band revalidation monitor.
 //!
-//! 1:1 port of `src/lib/scheduler/quota-cooldown-revalidation.mjs`.
-//!
 //! Periodically revalidates active `codex_vm` `quota_exhausted` node cooldowns on the Leader
 //! using the read-only `query_openai_quota_for_slot` probe and clears a cooldown ONLY when
 //! all five guards hold:
@@ -9,9 +7,8 @@
 //! 2. Respects `min_remaining_secs`, `min_penalty_age_secs`, per-slot `recheck_backoff_secs`
 //!    after conclusive negative answers (`window_full` / `window_limited`), serial execution
 //!    (`concurrency = 1`), `max_per_tick`, and 60s probe timeout.
-//! 3. Sample validity: `ok == true`, snapshot has finite `primary_used_percent < 100` &
-//!    `secondary_used_percent < 100`, parseable `updated_at` strictly `> penalty_since_ms`,
-//!    and neither `quota.status_5h` nor `quota.status_7d` is `"limited"`.
+//! 3. Require a complete, fresh sample (two readings or an explicit weekly-only primary).
+//!    Unless fresh spendable credits apply, no window may be full or limited.
 //! 4. Re-read active penalty immediately before `unrest`: clears only while `reason == "quota_exhausted"`
 //!    and `until` still matches the penalty that was verified.
 //! 5. Hot-configurable via `routing.quota_cooldown_revalidation` and strictly Leader-only.
@@ -22,7 +19,7 @@ use compact_str::CompactString;
 use gateway_upstream::quota_headers::CodexCreditsHeaders;
 use parking_lot::Mutex;
 use scheduler_core::SchedulerEngine;
-use scheduler_proto::codex_quota::{QuotaField, Stamped};
+use scheduler_proto::codex_quota::{QuotaField, Stamped, WINDOW_7D_MINUTES};
 use scheduler_proto::{
     NodeKey, NodeTelemetryUpdate, NodeType, TelemetryBatchRequest, TelemetrySource,
 };
@@ -32,7 +29,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 use tracing::{info, warn};
 use vm2_schedcfg::codex::codex_sample_time_ms as to_ms;
-use vm2_schedcfg::codex_quota_record::FieldValue;
+use vm2_schedcfg::codex_quota_record::{CLEARED_5H, FieldValue};
 
 const CODEX_NODE_TYPE: &str = "codex_vm";
 const QUOTA_REASON: &str = "quota_exhausted";
@@ -304,27 +301,35 @@ fn codex_credits_from_sample(sample: &QuotaSample) -> Option<CodexCreditsHeaders
 }
 
 /// Build the `DataPlane` telemetry update that installs a probe sample on a node. A window the
-/// sample does not carry stays untouched instead of being zeroed. The batch is flagged as an
+/// sample does not carry stays untouched unless explicitly retired by WHAM. The batch is flagged as an
 /// official probe reading: it is an admission fact, not a traffic observation, and must stay out
 /// of the passive `quota_samples` cache.
 fn quota_telemetry_from_sample(
     node_key: NodeKey,
     sample: &QuotaSample,
+    [clear_used, clear_reset]: [bool; 2],
 ) -> Option<NodeTelemetryUpdate> {
     let (w5, w7) = sample_windows(sample);
     let credits = codex_credits_from_sample(sample);
-    if w5 == SampleWindow::default() && w7 == SampleWindow::default() && credits.is_none() {
+    if !clear_used
+        && !clear_reset
+        && w5 == SampleWindow::default()
+        && w7 == SampleWindow::default()
+        && credits.is_none()
+    {
         return None;
     }
     let sampled_at = sample
         .updated_at_ms
         .filter(|ms| *ms > 0)
         .map(|ms| ms as u64);
+    let reset_5h = w5.reset_at_ms.map(Some).or(clear_reset.then_some(None));
     Some(NodeTelemetryUpdate {
         node_key,
-        quota_util_5h_pct: w5.used_pct,
+        quota_util_5h_pct: w5.used_pct.or(clear_used.then_some(0.0)),
+        codex_5h_absent: clear_used,
         quota_util_7d_pct: w7.used_pct,
-        quota_reset_5h_at_ms: w5.reset_at_ms.map(Some),
+        quota_reset_5h_at_ms: reset_5h,
         quota_reset_7d_at_ms: w7.reset_at_ms.map(Some),
         has_spendable_credits: credits.as_ref().map(CodexCreditsHeaders::is_spendable),
         codex_credits_expires_at_ms: credits.as_ref().map(CodexCreditsHeaders::expires_at_ms),
@@ -335,10 +340,7 @@ fn quota_telemetry_from_sample(
         codex_credits_sampled_at_ms: credits.as_ref().map(|c| c.fetched_at_ms),
         quota_official_probe: Some(true),
         quota_sampled_at_ms: sampled_at,
-        codex_reset_sampled_at_ms: Some([
-            w5.reset_at_ms.and(sampled_at),
-            w7.reset_at_ms.and(sampled_at),
-        ]),
+        codex_reset_sampled_at_ms: Some([reset_5h.and(sampled_at), w7.reset_at_ms.and(sampled_at)]),
         ..Default::default()
     })
 }
@@ -355,13 +357,22 @@ fn push_fresh_quota_sample(
     let Some(grant) = engine.config_snapshot().codex_grant(&node_key) else {
         return false;
     };
-    push_quota_sample(engine, node_key, sample, Default::default(), None, &grant)
+    push_quota_sample(
+        engine,
+        node_key,
+        sample,
+        [false; 2],
+        Default::default(),
+        None,
+        &grant,
+    )
 }
 
 fn push_quota_sample(
     engine: &SchedulerEngine,
     node_key: NodeKey,
     sample: &QuotaSample,
+    clear_5h: [bool; 2],
     future: [Option<scheduler_proto::codex_quota::FutureClamp>; 5],
     seed_origin: Option<scheduler_proto::codex_quota::QuotaOrigin>,
     grant: &scheduler_proto::CodexGrant,
@@ -371,7 +382,7 @@ fn push_quota_sample(
     if !engine.is_dataplane_owned(NodeType::CodexVm) || !engine.node_configured(node_key.as_str()) {
         return false;
     }
-    let Some(mut update) = quota_telemetry_from_sample(node_key, sample) else {
+    let Some(mut update) = quota_telemetry_from_sample(node_key, sample, clear_5h) else {
         return false;
     };
     update.codex_quota_future = future;
@@ -403,6 +414,7 @@ pub(crate) fn push_grant_quota_reading(
     credits: Option<&Value>,
     fetched_at_ms: i64,
     grant: &scheduler_proto::CodexGrant,
+    extra: &serde_json::Map<String, Value>,
 ) -> bool {
     let sample = QuotaSample {
         snapshot: usage.get("snapshot").filter(|v| v.is_object()).cloned(),
@@ -414,6 +426,7 @@ pub(crate) fn push_grant_quota_reading(
         engine,
         NodeKey::from(format!("{CODEX_NODE_TYPE}:{vm_id}")),
         &sample,
+        CLEARED_5H.map(|(_, key)| extra.contains_key(key)),
         Default::default(),
         None,
         grant,
@@ -434,7 +447,15 @@ fn push_persisted_quota_reading(
     else {
         return false;
     };
-    push_grant_quota_reading(engine, vm_id, usage, credits, fetched_at_ms, &grant)
+    push_grant_quota_reading(
+        engine,
+        vm_id,
+        usage,
+        credits,
+        fetched_at_ms,
+        &grant,
+        &Default::default(),
+    )
 }
 
 /// A probe sample carrying only the given standard windows, filed under their canonical roles
@@ -544,25 +565,29 @@ pub(crate) fn seed_scheduler_from_codex_slots_read(
             (_, RuntimeRows::Failed) => QuotaOrigin::DiskFallback,
         };
         // Keep equal-time utilization and reset fields of one origin in the same update.
-        let mut by_time = std::collections::BTreeMap::<(u64, u8), (QuotaOrigin, Vec<_>)>::new();
+        let mut by_time = std::collections::BTreeMap::new();
         for f in QuotaField::WINDOWS.into_iter().chain(QuotaField::RESETS) {
             if let Some(Stamped {
-                value: FieldValue::Window(w),
+                value,
                 at: Some(at),
             }) = picked.get(f)
             {
                 let origin = origin(f);
                 let group = u8::from(matches!(origin, QuotaOrigin::Row(_)));
-                by_time
-                    .entry((*at, group))
-                    .or_insert((origin, Vec::new()))
-                    .1
-                    .push((f.id(), w));
+                let (_, windows, clear) =
+                    by_time
+                        .entry((*at, group))
+                        .or_insert((origin, Vec::new(), [false; 2]));
+                match value {
+                    FieldValue::Window(w) => windows.push((f.id(), w)),
+                    FieldValue::Cleared5h => clear[usize::from(f == QuotaField::Reset5h)] = true,
+                    FieldValue::Credits(_) => unreachable!("window field"),
+                }
             }
         }
         let mut samples: Vec<_> = by_time
             .into_iter()
-            .map(|((at, _), (origin, windows))| (window_sample(&windows, at), origin))
+            .map(|((at, _), (origin, windows, clear))| (window_sample(&windows, at), origin, clear))
             .collect();
         if let Some(Stamped {
             value: FieldValue::Credits(credits),
@@ -577,6 +602,7 @@ pub(crate) fn seed_scheduler_from_codex_slots_read(
                     updated_at_ms: Some(*at as i64),
                 },
                 origin(QuotaField::Credits),
+                [false; 2],
             ));
         }
         let node_key = NodeKey::from(format!("{CODEX_NODE_TYPE}:{vm_id}"));
@@ -585,11 +611,12 @@ pub(crate) fn seed_scheduler_from_codex_slots_read(
         }
         let grant = vm2_schedcfg::codex::quota_grant(&vm);
         let mut accepted = false;
-        for (sample, origin) in &samples {
+        for (sample, origin, clear) in &samples {
             accepted |= push_quota_sample(
                 engine,
                 node_key.clone(),
                 sample,
+                *clear,
                 picked.future.clone(),
                 Some(*origin),
                 &grant,
@@ -624,15 +651,6 @@ fn sample_has_spendable_credits(sample: &QuotaSample, now_ms: i64) -> bool {
     now_ms.saturating_sub(fetched_at_ms) <= ttl_ms
 }
 
-/// 1:1 port of `evaluateQuotaCooldownSample`, plus fresh spendable Codex credits early-clear.
-pub fn evaluate_quota_cooldown_sample(
-    sample: &QuotaSample,
-    penalty_since_ms: Option<i64>,
-) -> QuotaCooldownDecision {
-    let now_ms = sample.updated_at_ms.unwrap_or_else(CpRoutesState::now_ms);
-    evaluate_quota_cooldown_sample_at(sample, penalty_since_ms, now_ms)
-}
-
 /// Clock-injectable variant of [`evaluate_quota_cooldown_sample`] for TTL-aware credits checks.
 pub fn evaluate_quota_cooldown_sample_at(
     sample: &QuotaSample,
@@ -647,7 +665,19 @@ pub fn evaluate_quota_cooldown_sample_at(
     };
     let primary = num_val(snapshot.get("primary_used_percent"));
     let secondary = num_val(snapshot.get("secondary_used_percent"));
-    let (Some(primary), Some(secondary)) = (primary, secondary) else {
+    // WHAM can return just a weekly primary. A partial second window is not
+    // evidence of a single-window account; never infer a missing window from zero.
+    let weekly_only = primary.is_some_and(|p| p >= 0.0)
+        && num_val(snapshot.get("primary_window_minutes")) == Some(WINDOW_7D_MINUTES as f64)
+        && [
+            "secondary_used_percent",
+            "secondary_window_minutes",
+            "secondary_reset_at",
+            "secondary_reset_after_seconds",
+        ]
+        .iter()
+        .all(|key| snapshot.get(*key).is_none_or(Value::is_null));
+    if primary.is_none() || (secondary.is_none() && !weekly_only) {
         return QuotaCooldownDecision {
             clear: false,
             reason: "window_missing".to_owned(),
@@ -673,7 +703,7 @@ pub fn evaluate_quota_cooldown_sample_at(
             reason: "credits_spendable".to_owned(),
         };
     }
-    if primary >= 100.0 || secondary >= 100.0 {
+    if primary.is_some_and(|p| p >= 100.0) || secondary.is_some_and(|p| p >= 100.0) {
         return QuotaCooldownDecision {
             clear: false,
             reason: "window_full".to_owned(),
@@ -2181,14 +2211,9 @@ mod tests {
         let newer = persisted_codex_vm("vm-test", now - 60_000, 88.0, 41.0);
         let dir = vms_dir_with("promotion-reseed", &newer);
         let store = unreachable_scheduler_store();
-        let dataplane = crate::config::DataplanePlatforms {
-            codex: true,
-            ..crate::config::DataplanePlatforms::off()
-        };
 
         crate::control_plane::reseed_scheduler_quota_on_promotion(
             &engine,
-            dataplane,
             &crate::cp_wire::p6r::AccountQuotaBook::new(None),
             &store,
             dir.to_str().unwrap(),
@@ -2691,6 +2716,94 @@ mod tests {
         );
     }
 
+    #[test]
+    fn weekly_only_plan_retires_exhausted_5h_until_a_newer_window_arrives() {
+        use crate::cp_routes::vm_codex::persist_probe_answer_for_test;
+
+        let (root, store) = temp_vm_store("weekly-only-plan");
+        write_vm(
+            &root,
+            &json!({"id":"vm-test", "platform":"openai", "status":"running", "codex":{}}),
+        );
+        let engine = boot_codex_engine();
+        let first = CLOCK_T0 - 120_000;
+        let plus = wham_payload(first, Some(100.0), Some(40.0), Some((false, false)));
+        let probe = |payload: &Value, at: u64, row: Option<&_>| {
+            let at = at as i64;
+            let (vm, row, usage) =
+                persist_probe_answer_for_test(&store, "vm-test", payload, at, CLOCK_T0 as i64, row);
+            let (extra, _) = crate::cp_routes::vm_codex::probe_reading(payload, 200, at);
+            let grant = engine.config_snapshot().codex_grant(NODE_KEY).unwrap();
+            push_grant_quota_reading(&engine, "vm-test", &usage, None, at, &grant, &extra);
+            (vm, row)
+        };
+        let (old_vm, old_row) = probe(&plus, first, None);
+        assert!(gate_reached(&engine));
+
+        let second = CLOCK_T0 - 60_000;
+        let weekly = json!({"plan_type":"prolite", "rate_limit":{
+            "allowed":true, "limit_reached":false,
+            "primary_window":{"used_percent":0, "limit_window_seconds":604800,
+                "reset_after_seconds":86400, "reset_at":second / 1000 + 86400},
+            "secondary_window":null
+        }});
+        let (_, row) = probe(&weekly, second, Some(&old_row));
+        let vm = read_vm(&root, "vm-test");
+        let assert_retired = |engine: &SchedulerEngine| {
+            let grant = engine.config_snapshot().codex_grant(NODE_KEY).unwrap();
+            let five = engine.codex_panel_samples(NODE_KEY, &grant)[0];
+            assert!(!gate_reached(engine));
+            assert_eq!(five.used, None);
+            assert_eq!(five.reset, None);
+        };
+        assert_retired(&engine);
+        assert!(vm["codex"]["extra"]["codex_5h_used_percent"].is_null());
+        assert!(vm["codex"]["usage"]["limits"]["reset_5h_at"].is_null());
+        assert_eq!(row.used_5h_pct, None);
+        assert_eq!(row.reset_5h_at, None);
+        assert_eq!(row.used_7d_pct, Some(0.0));
+        assert_eq!(row.credits, old_row.credits);
+
+        let saved = serde_json::to_value(&row).unwrap();
+        for (disk, runtime) in [
+            (vm.clone(), saved.clone()),
+            (old_vm.unwrap(), saved),
+            (vm, serde_json::to_value(&old_row).unwrap()),
+        ] {
+            let restarted = boot_codex_engine();
+            seed_scheduler_from_codex_slots(&restarted, [(disk, Some(runtime))], CLOCK_T0 as i64);
+            assert_retired(&restarted);
+            push_persisted_quota_reading(
+                &restarted,
+                "vm-test",
+                &refreshed_usage(first, 100.0, 40.0).0,
+                None,
+                first as i64,
+            );
+            assert_retired(&restarted);
+        }
+
+        let late_frame = passive_frame_into_row(
+            Some(row.clone()),
+            &codex_rate_limit_headers("100", "40"),
+            first,
+        );
+        assert_eq!(late_frame.used_5h_pct, None);
+        assert_eq!(late_frame.reset_5h_at, None);
+        let (_, restored) = probe(&plus, CLOCK_T0, Some(&row));
+        assert!(gate_reached(&engine));
+        let (_, late) = probe(&weekly, second, Some(&restored));
+        assert!(gate_reached(&engine));
+        assert_eq!(late.used_5h_pct, Some(100.0));
+        assert_eq!(late.reset_5h_at, old_row.reset_5h_at);
+        let after = read_vm(&root, "vm-test");
+        assert_eq!(
+            after["codex"]["extra"]["codex_5h_used_percent"].as_f64(),
+            Some(100.0)
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// P1-2 (#4635 review), on the real topology: the control-plane tick reads a newer
     /// `credits=false` from vm.json first; the official `credits=true` sampled before it arrives
     /// late and must not reopen the 100% gate; the next tick sending the same false keeps it shut.
@@ -2817,6 +2930,73 @@ mod tests {
     }
 
     #[test]
+    fn weekly_only_refresh_reopens_the_gate_and_allows_cooldown_recovery() {
+        let (engine, clock) = boot_codex_engine_with_clock();
+        let before = engine.now_ms();
+        push_passive_reading(&engine, 0.0, 100.0, None, Some(before + 41 * 3_600_000));
+        assert!(
+            live_node(&engine)
+                .restrict_reasons
+                .contains(&scheduler_proto::RestrictReason::QuotaGateReached)
+        );
+        clock.advance_ms(1_000);
+        let now = engine.now_ms() as i64;
+        let (_, usage) = crate::cp_routes::vm_codex::build_extra_and_usage(
+            &json!({"primary_window": {
+                "used_percent": 0, "limit_window_seconds": 604800, "reset_after_seconds": 604800
+            }}),
+            now,
+        );
+        let sample = extract_quota_sample(&json!({"ok": true, "usage": usage})).unwrap();
+        assert!(push_persisted_quota_reading(
+            &engine, "vm-test", &usage, None, now
+        ));
+        let node = live_node(&engine);
+        assert_eq!(node.quota_util_7d_pct, 0.0);
+        assert_eq!(node.quota_reset_7d_at_ms, Some(now as u64 + 604_800_000));
+        assert!(!node.restricted);
+        let decision = evaluate_quota_cooldown_sample_at(&sample, Some(before as i64), now);
+        assert!(decision.clear, "{}", decision.reason);
+    }
+
+    #[test]
+    fn weekly_revalidation_keeps_incomplete_stale_and_limited_samples_closed() {
+        let now = 1_700_000_000_000;
+        let check = |patch: Value, status: &str, at| {
+            let mut snapshot = json!({"primary_window_minutes": 10080, "primary_used_percent": 0});
+            snapshot
+                .as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            let sample = QuotaSample {
+                snapshot: Some(snapshot),
+                quota: Some(json!({"status_7d": status})),
+                credits: None,
+                updated_at_ms: Some(at),
+            };
+            let decision = evaluate_quota_cooldown_sample_at(&sample, Some(now - 1), now);
+            assert!(!decision.clear);
+            decision.reason
+        };
+        for partial in [
+            json!({"primary_window_minutes": 300}),
+            json!({"primary_window_minutes": null}),
+            json!({"primary_used_percent": null}),
+            json!({"secondary_window_minutes": 300}),
+            json!({"secondary_reset_after_seconds": 600}),
+            json!({"secondary_used_percent": "unknown"}),
+        ] {
+            assert_eq!(check(partial, "ok", now), "window_missing");
+        }
+        assert_eq!(check(json!({}), "ok", now - 1), "sample_stale");
+        assert_eq!(check(json!({}), "limited", now), "window_limited");
+        assert_eq!(
+            check(json!({"primary_used_percent": 100}), "ok", now),
+            "window_full"
+        );
+    }
+
+    #[test]
     fn revalidated_sample_installs_fresh_reading_and_reopens_quota_gate() {
         let (engine, clock) = boot_codex_engine_with_clock();
         let reset_5h_at_ms = clock.current_ms() + 3_600_000;
@@ -2918,7 +3098,7 @@ mod tests {
             credits: None,
             updated_at_ms: Some(now as i64),
         };
-        let update = quota_telemetry_from_sample(NodeKey::from(NODE_KEY), &partial)
+        let update = quota_telemetry_from_sample(NodeKey::from(NODE_KEY), &partial, [false; 2])
             .expect("partial sample still yields an update");
         assert_eq!(update.quota_util_5h_pct, Some(30.0));
         assert_eq!(update.quota_util_7d_pct, None);

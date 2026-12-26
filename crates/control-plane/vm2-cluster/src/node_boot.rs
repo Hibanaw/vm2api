@@ -135,10 +135,7 @@ pub trait NodeBootEnv: Send + Sync {
     /// The binaries for slot-bin (missing = skipped): vm2d pushes `kin-egress` only (Node also
     /// `kin-worker`; vm2-hostports H-22).
     fn slot_binaries(&self) -> Vec<(String, Option<Vec<u8>>)>;
-    /// `resolveEgressBin(...).engine === 'go'` and `proxy_pool_config` (egress config input).
-    fn egress_engine_go(&self) -> bool {
-        false
-    }
+    /// `proxy_pool_config` (egress config input).
     fn pool_config(&self) -> Option<vm2_slot::jscompat_local::json::JsObject> {
         None
     }
@@ -602,7 +599,6 @@ pub async fn ensure_remote_egress(
             routes: Vec::new(),
             pool_config: pool.as_ref(),
             proxy,
-            engine_go: env.egress_engine_go(),
             internal_probe_env: false,
         });
     let body = vm2_slot::egress::config::egress_config_body(&cfg);
@@ -712,6 +708,62 @@ pub async fn ensure_remote_egress(
     })
 }
 
+pub(crate) fn vm_slot_generation(vm: &JsValue) -> Option<String> {
+    let g = js_s(vm, "slot_generation");
+    if !g.trim().is_empty() {
+        return Some(g.trim().to_owned());
+    }
+    let c = js_s(vm, "created_at");
+    if !c.trim().is_empty() {
+        return Some(c.trim().to_owned());
+    }
+    None
+}
+
+// A cold connection can also encounter an empty directory left by an older
+// deployment, before remote retirement fences existed.
+fn current_slot_generation(
+    root: &std::path::Path,
+    id: &str,
+    vm: &JsValue,
+) -> ClusterResult<Option<String>> {
+    let store = vm2_slot::vm_file::VmStore::new(
+        root.to_string_lossy(),
+        Arc::new(vm2_slot::util::SystemClock),
+    );
+    let expected = vm_slot_generation(vm);
+    let live = store
+        .read(id)
+        .map_err(|_| ClusterError::new(502, "slot_record_read_failed", "无法校验槽位记录"))?;
+    if live.is_none_or(|record| vm_slot_generation(&JsValue::Object(record)) != expected) {
+        return Err(ClusterError::new(
+            409,
+            "remote_dir_generation_mismatch",
+            "槽位已删除或重建，拒绝使用过期记录初始化远端目录",
+        ));
+    }
+    Ok(expected)
+}
+
+/// Node slots are linux/amd64 (`preflight::AMD64`), but a control plane on arm64 has aarch64
+/// programs next to it, which a node could not run.
+fn require_amd64_binaries(binaries: &[(String, Option<Vec<u8>>)]) -> ClusterResult<()> {
+    for (name, data) in binaries {
+        let Some(data) = data else { continue };
+        // ELF, 64-bit, little-endian, `e_machine` 62 (x86-64).
+        let amd64 =
+            data.len() >= 64 && data.starts_with(b"\x7fELF\x02\x01") && data[18..20] == [62, 0];
+        if !amd64 {
+            return Err(ClusterError::new(
+                500,
+                "slot_payload_invalid",
+                format!("{name} 不是 linux amd64 ELF，未推送到节点"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `pushSlotBinaries(vm, projectRoot, session)` → binary digest.
 pub async fn push_slot_binaries(
     bs: &BootSession<'_>,
@@ -719,13 +771,19 @@ pub async fn push_slot_binaries(
     env: &dyn NodeBootEnv,
     vm: &JsValue,
 ) -> ClusterResult<String> {
+    // Before anything is written on the node.
+    let binaries = env.slot_binaries();
+    require_amd64_binaries(&binaries)?;
     let id = js_s(vm, "id");
     let dir = crate::manager::remote_slot_dir(bs.host(), &id);
     let owner = owner_for(bs.host(), vm, env.env());
-    st.prepared.ensure(bs.s(), &dir, &id, owner).await?;
+    let slot_gen = current_slot_generation(&env.project_root(), &id, vm)?;
+    st.prepared
+        .ensure(bs.s(), &dir, &id, owner, slot_gen.as_deref())
+        .await?;
     let remote = format!("{dir}/slot-bin");
     let mut digest = <sha2::Sha256 as sha2::Digest>::new();
-    for (name, data) in env.slot_binaries() {
+    for (name, data) in binaries {
         let Some(data) = data else { continue };
         let target = format!("{remote}/{name}");
         let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&data));
@@ -764,6 +822,47 @@ pub async fn push_slot_binaries(
     Ok(hex::encode(sha2::Digest::finalize(digest)))
 }
 
+/// Zero-restart push of the verified CRAG v2 tree onto a running remote slot's `slot-bin`
+/// mount (`/opt/kin-live/crag-v2`) so Claude Code auth login can self-heal when the bundled
+/// native Claude binary is missing or stale. Returns `Ok(true)` when a verified payload was
+/// pushed, `Ok(false)` when the slot is Codex or no CRAG package is staged on the control plane.
+pub async fn push_auth_crag_slot(
+    bs: &BootSession<'_>,
+    st: &BootState,
+    env: &dyn NodeBootEnv,
+    vm: &JsValue,
+) -> ClusterResult<bool> {
+    if is_codex_vm(vm) {
+        return Ok(false);
+    }
+    let id = js_s(vm, "id");
+    if id.is_empty() {
+        return Err(ClusterError::new(400, "vm_required", "vm id missing"));
+    }
+    let payload = env.crag_payload_for(vm, false)?;
+    let Some(payload) = payload else {
+        return Ok(false);
+    };
+    let dir = crate::manager::remote_slot_dir(bs.host(), &id);
+    let owner = owner_for(bs.host(), vm, env.env());
+    let slot_gen = current_slot_generation(&env.project_root(), &id, vm)?;
+    st.prepared
+        .ensure(bs.s(), &dir, &id, owner, slot_gen.as_deref())
+        .await?;
+    push_crag_slot(
+        bs.s(),
+        bs.rng,
+        &st.sha,
+        &dir,
+        &bs.host().root,
+        owner,
+        Some(payload),
+        vm2_slot::spec::SeccompProfile::CragV2.text().as_bytes(),
+    )
+    .await?;
+    Ok(true)
+}
+
 /// `pushSlotFiles(vm, slotDir, sets, session)` → pushed rels.
 pub async fn push_slot_files(
     bs: &BootSession<'_>,
@@ -775,7 +874,10 @@ pub async fn push_slot_files(
     let id = js_s(vm, "id");
     let dir = crate::manager::remote_slot_dir(bs.host(), &id);
     let owner = owner_for(bs.host(), vm, env.env());
-    st.prepared.ensure(bs.s(), &dir, &id, owner).await?;
+    let slot_gen = current_slot_generation(&env.project_root(), &id, vm)?;
+    st.prepared
+        .ensure(bs.s(), &dir, &id, owner, slot_gen.as_deref())
+        .await?;
     let local = env.project_root().join("vms").join(&id);
     let mut pushed = Vec::new();
     for rel in sets.iter().flat_map(|s| slot_file_set(s)) {
@@ -872,7 +974,10 @@ pub async fn reconcile_slot_credentials(
     let id = js_s(vm, "id");
     let dir = crate::manager::remote_slot_dir(bs.host(), &id);
     let owner = owner_for(bs.host(), vm, env.env());
-    st.prepared.ensure(bs.s(), &dir, &id, owner).await?;
+    let slot_gen = current_slot_generation(&env.project_root(), &id, vm)?;
+    st.prepared
+        .ensure(bs.s(), &dir, &id, owner, slot_gen.as_deref())
+        .await?;
     let local = env.project_root().join("vms").join(&id);
     let (pushed, emailed) =
         push_slot_credentials(bs.s(), bs.rng, &local, &dir, owner, is_codex_vm(vm)).await?;
@@ -1821,7 +1926,10 @@ pub async fn push_kernel_selection(
     let id = js_s(vm, "id");
     let dir = crate::manager::remote_slot_dir(bs.host(), &id);
     let owner = owner_for(bs.host(), vm, env.env());
-    st.prepared.ensure(bs.s(), &dir, &id, owner).await?;
+    let slot_gen = current_slot_generation(&env.project_root(), &id, vm)?;
+    st.prepared
+        .ensure(bs.s(), &dir, &id, owner, slot_gen.as_deref())
+        .await?;
     let wrap = push_live_wrap(
         bs.s(),
         bs.rng,
@@ -1922,7 +2030,10 @@ pub async fn refresh_docker_slot_payload(
     let pushed = async {
         let payload = env.crag_payload_for(vm, crag_required)?;
         if payload.is_some() {
-            st.prepared.ensure(bs.s(), &dir, &id, owner).await?;
+            let slot_gen = current_slot_generation(&env.project_root(), &id, vm)?;
+            st.prepared
+                .ensure(bs.s(), &dir, &id, owner, slot_gen.as_deref())
+                .await?;
         }
         push_crag_slot(
             bs.s(),
@@ -2035,4 +2146,27 @@ pub async fn refresh_docker_slot_payload(
     };
     json!({ "id": id, "node_id": node_id, "ok": true, "image": image, "kernel_changed": true,
         "restarted": true, "kernel": { "ok": true, "action": action } })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::require_amd64_binaries;
+
+    fn elf(machine: u8) -> Vec<u8> {
+        let mut bytes = vec![0; 64];
+        bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        bytes[18] = machine;
+        bytes
+    }
+
+    #[test]
+    fn only_amd64_programs_are_pushed_to_a_node() {
+        let one = |data| [("kin-egress".to_owned(), data)];
+        assert!(require_amd64_binaries(&one(Some(elf(62)))).is_ok());
+        assert!(require_amd64_binaries(&one(None)).is_ok());
+        for bad in [elf(183), b"#!/bin/sh\n".to_vec(), Vec::new()] {
+            let error = require_amd64_binaries(&one(Some(bad))).unwrap_err();
+            assert_eq!(error.code, "slot_payload_invalid");
+        }
+    }
 }

@@ -1,10 +1,10 @@
 //! The official usage probe of one Claude slot: oauth/crs-usage-probe.mjs (all exports) and
 //! oauth/usage-probe.mjs `probeAccount`, plus the `/internal/oauth/usage` branch of
-//! transport/go-worker-client.mjs `callWorkerGet` (CRAG kernel first, `kin-worker oauth usage` fallback).
+//! transport/go-worker-client.mjs `callWorkerGet` (CRAG kernel first, in-process OAuth usage fallback).
 //!
-//! This crate still has no HTTP client: the three upstream-facing calls are ports ([`UsagePorts`]):
+//! [`UsagePorts`] provides the three upstream-facing calls:
 //! the kernel `GET /internal/v1/oauth/usage` over the slot's `kernel.sock` (vm2d, same headers as Node's
-//! `workerRequest`), `kin-worker oauth usage|profile` (the [`crate::refresh::RefreshCoordinator`] single
+//! `workerRequest`), in-process OAuth usage/profile (the [`crate::refresh::RefreshCoordinator`] single
 //! writer — refresh-first when due, exactly `runSlotOauth`), and the Fable Messages hop through the slot
 //! kernel (`probeFableEntitlement`'s `callRustKernel`).
 //!
@@ -25,7 +25,6 @@ use crate::usage::{
 /// Current Max model first; the previous ids are only fallbacks when this one is missing.
 pub const FABLE_TIER_MODELS: [&str; 3] = ["claude-fable-5-2", "claude-fable-5-1", "claude-fable-5"];
 pub const FABLE_PROBE_MODEL: &str = FABLE_TIER_MODELS[0];
-pub const OAUTH_USAGE_PATH: &str = "/api/oauth/usage";
 /// Passive sampling from Messages response headers (no `GET /api/oauth/usage`).
 pub const PASSIVE_HEADER_SOURCE: &str = "messages-headers";
 
@@ -750,9 +749,13 @@ fn iso_now(ports: &dyn UsagePorts) -> String {
 pub fn oauth_subscription_from_profile(profile: &Value, observed_at: i64) -> Value {
     static SEAT: OnceLock<Regex> = OnceLock::new();
     let id = flatten_oauth_identity(profile);
-    let seat = js::str_or_empty(js::get(js::get(Some(profile), "organization"), "seat_tier"))
-        .trim()
-        .to_lowercase();
+    let seat = js::str_or_empty(
+        profile
+            .pointer("/organization/seat_tier")
+            .or_else(|| profile.get("seat_tier")),
+    )
+    .trim()
+    .to_lowercase();
     let s = |v: &Option<String>| v.clone().map(Value::String).unwrap_or(Value::Null);
     json!({
         "account_uuid": s(&id.account_uuid),

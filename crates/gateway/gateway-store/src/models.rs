@@ -1,3 +1,4 @@
+use crate::endpoint_proxy::ProxyUnavailable;
 use compact_str::CompactString;
 use scheduler_proto::{NodeKey, PoolBindingMode, PoolId};
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,18 @@ pub const UNOWNED_DENY_SENTINEL: &str = "__unowned_deny__";
 /// scoped key resolves to zero eligible backend nodes (`src/lib/scheduler/scheduler-runtime.mjs:4350`),
 /// preventing `allowed_node_keys = []` from widening to "allow all nodes in pool".
 pub const NO_ELIGIBLE_NODE_SENTINEL: &str = "__no_eligible_node__";
+
+/// JS trim misses NEXT LINE and Rust trim misses BOM. Historical key owners can contain both.
+pub fn canonical_key_owner(owner: &str) -> &str {
+    owner.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
+pub fn is_reserved_key_owner(owner: &str) -> bool {
+    matches!(
+        canonical_key_owner(owner),
+        "" | PLATFORM_OWNER_SENTINEL | UNOWNED_DENY_SENTINEL | NO_ELIGIBLE_NODE_SENTINEL
+    )
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WindowQuotaState {
@@ -417,6 +430,13 @@ impl ApiKeyAuthRecord {
         crate::auth::parse_iso_to_ms(raw).is_some_and(|exp_ms| exp_ms <= now_ms)
     }
 
+    /// Shared by unified inference and the action routes that bill separately.
+    pub fn needs_request_hold(&self) -> bool {
+        self.key_mode == KeyMode::Standard
+            && !crate::is_synthetic_auth_key_id(&self.id)
+            && self.effective_quota_requests() > 0
+    }
+
     pub fn effective_quota_requests(&self) -> i64 {
         if self.quota_requests > 0 {
             self.quota_requests
@@ -701,10 +721,15 @@ impl RpmCheckResult {
 pub struct ConcurrencyPermit {
     pub key_id: CompactString,
     pub slot_token: CompactString,
+    pub(crate) quota_hint_clear: bool,
     on_drop: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl ConcurrencyPermit {
+    pub fn quota_hint_clear(&self) -> bool {
+        self.quota_hint_clear
+    }
+
     pub fn new(
         key_id: impl Into<CompactString>,
         slot_token: impl Into<CompactString>,
@@ -713,6 +738,7 @@ impl ConcurrencyPermit {
         Self {
             key_id: key_id.into(),
             slot_token: slot_token.into(),
+            quota_hint_clear: false,
             on_drop,
         }
     }
@@ -990,38 +1016,22 @@ impl VmRuntimeRecord {
                 || s.eq_ignore_ascii_case("unsupported")
         })
     }
-
-    /// Collect all model keys actively denied or cooling at `now_ms`.
-    pub fn denied_models_at(&self, now_ms: u64) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for (model, &until) in &self.model_denied_until {
-            if until > now_ms && !out.iter().any(|m| m.eq_ignore_ascii_case(model)) {
-                out.push(model.clone());
-            }
-        }
-        for (model, st) in &self.model_states {
-            let active = st.cooldown_until_ms.is_some_and(|u| u > now_ms)
-                || st.status.eq_ignore_ascii_case("denied")
-                || st.status.eq_ignore_ascii_case("model_denied")
-                || st.status.eq_ignore_ascii_case("unsupported");
-            if active && !out.iter().any(|m| m.eq_ignore_ascii_case(model)) {
-                out.push(model.clone());
-            }
-        }
-        out
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiEndpointKeyRecord {
     pub id: CompactString,
     pub api_key: String,
+    /// Resolved exit address; `None` = direct unless `proxy_unavailable` is set.
     #[serde(default)]
     pub proxy_url: Option<String>,
     #[serde(default)]
     pub disabled: bool,
     #[serde(default)]
     pub cooldown_until_ms: Option<u64>,
+    /// Set when the bound proxy cannot be used: the key is skipped, never sent directly.
+    #[serde(default)]
+    pub proxy_unavailable: Option<ProxyUnavailable>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1048,26 +1058,9 @@ pub struct ApiEndpointRecord {
     /// Full alias -> ordered list of upstream target model names (`api_endpoint_models`).
     #[serde(default)]
     pub model_aliases: BTreeMap<String, Vec<String>>,
-}
-
-impl ApiEndpointRecord {
-    /// Returns `api_key_entries` if populated, or synthesizes a legacy single-key entry from
-    /// `api_key`/`proxy_url` for backward-compatible callers and tests.
-    pub fn effective_key_entries(&self) -> Vec<ApiEndpointKeyRecord> {
-        if !self.api_key_entries.is_empty() {
-            return self.api_key_entries.clone();
-        }
-        if self.api_key.is_empty() {
-            return Vec::new();
-        }
-        vec![ApiEndpointKeyRecord {
-            id: CompactString::const_new("legacy"),
-            api_key: self.api_key.clone(),
-            proxy_url: self.proxy_url.clone(),
-            disabled: false,
-            cooldown_until_ms: None,
-        }]
-    }
+    /// Concurrent request and online session cap; `None` = the default.
+    #[serde(default)]
+    pub max_concurrency: Option<u32>,
 }
 
 /// Resolve a credential-free egress exit identity for shared-IP `poison_tracker`.
@@ -1120,6 +1113,16 @@ pub struct RoutingSnapshot {
     pub version: u64,
     pub loaded_at_ms: u64,
     pub raw: serde_json::Value,
+}
+
+impl RoutingSnapshot {
+    /// Ingress has bounded the caller's body. The authenticated hop also carries the
+    /// gateway's serialized envelope, which can push an exact-limit body over the limit.
+    /// Omit an unset policy so standalone kernels retain their own defaults.
+    pub fn kernel_request_limit(&self, envelope_bytes: usize) -> Option<usize> {
+        let bytes = vm2_core::config::max_request_bytes(Some(&self.raw), 0.0) as usize;
+        (bytes > 0).then_some(bytes.max(envelope_bytes))
+    }
 }
 
 /// `usage_logs` row, including the immutable image settlement when present.
@@ -1332,6 +1335,9 @@ pub struct DrainStats {
     pub attempts_flushed: usize,
     pub debug_flushed: usize,
     pub errors: usize,
+    /// Queued and in-flight log entries (including merges) still unconfirmed at timeout.
+    #[serde(default)]
+    pub unconfirmed: usize,
     pub timed_out: bool,
 }
 
@@ -1531,6 +1537,18 @@ pub struct KeyRecentRequestsPage {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn kernel_request_limit_allows_framing_for_an_exact_limit_request() {
+        let mut routing = RoutingSnapshot::default();
+        assert_eq!(routing.kernel_request_limit(1024), None);
+        for mib in [128usize, 8] {
+            routing.raw = json!({"failover":{"max_request_mib":mib}});
+            let bytes = mib << 20;
+            assert_eq!(routing.kernel_request_limit(1024), Some(bytes));
+            assert_eq!(routing.kernel_request_limit(bytes + 500), Some(bytes + 500));
+        }
+    }
 
     #[test]
     fn device_id_trust_defaults_to_trusted_and_relay_key_drops_device() {

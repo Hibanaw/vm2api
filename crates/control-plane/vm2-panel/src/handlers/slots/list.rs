@@ -11,7 +11,7 @@ use super::js::{num, number, string, trim, truthy};
 use super::summary::normalize_owner;
 use super::view::{ListInputs, enrich_vm};
 use crate::acl::PanelRole;
-use crate::auth::AuthContext;
+use crate::auth::{AuthContext, AuthKind};
 use crate::handlers::RequestMeta;
 use crate::response::{JsonBody, json};
 use crate::state::PanelState;
@@ -29,6 +29,10 @@ use std::sync::Arc;
 pub trait SlotDataSource: Send + Sync {
     /// Raw vm.json records in listing order (`listVms` reads `readdirSync(vms/)`), `id == file name`.
     async fn records(&self) -> Vec<Value>;
+    /// Best-effort panel rows plus whether the source could enumerate every slot.
+    async fn records_snapshot(&self) -> (Vec<Value>, bool) {
+        (self.records().await, true)
+    }
     /// The live inputs of one list/detail build. `bypass` = `?refresh=1` (fresh reads).
     async fn inputs(&self, records: &[Value], bypass: bool) -> ListInputs;
     /// The inputs of the detail drawer (`buildVmDetail`). rev69 PANEL-7: Node probes the slot's
@@ -152,11 +156,6 @@ impl SlotsService {
         }
     }
 
-    pub fn with_create_runtime(mut self, rt: Arc<dyn super::create::SlotCreateRuntime>) -> Self {
-        self.create_runtime = Some(rt);
-        self
-    }
-
     /// P6b: the credential / seed routes' runtime and vm2-oauth's single writer.
     pub fn with_cred_runtime(
         mut self,
@@ -173,26 +172,9 @@ impl SlotsService {
         self
     }
 
-    pub fn with_fleet_runtime(mut self, rt: Arc<dyn super::fleet::SlotFleetRuntime>) -> Self {
-        self.fleet_runtime = Some(rt);
-        self
-    }
-
-    pub fn with_sched_runtime(mut self, rt: Arc<dyn super::sched::SlotSchedRuntime>) -> Self {
-        self.sched_runtime = Some(rt);
-        self
-    }
-
+    #[cfg(test)]
     pub fn with_patch_runtime(mut self, rt: Arc<dyn super::patch::SlotPatchRuntime>) -> Self {
         self.patch_runtime = Some(rt);
-        self
-    }
-
-    pub fn with_switch_runtime(
-        mut self,
-        rt: Arc<dyn vm2_slot::lifecycle::kernel_switch::KernelSwitchRuntime>,
-    ) -> Self {
-        self.switch_runtime = Some(rt);
         self
     }
 
@@ -292,12 +274,34 @@ pub fn build_vm_list(
         let summary = super::summary::summarize_vm_with_routing(raw, now, Some(&inputs.routing));
         enrich_vm(&summary, inputs, role_s, now)
     };
-    // Each slot's view is independent: project large lists on a few scoped threads (order kept).
+    // Pre-build shared lookup indices once before fan-out so scoped workers probe O(1) maps
+    // instead of racing on OnceLock initialization or scanning proxies/accounts per slot.
+    if let Some(accs) = inputs
+        .account_snapshot
+        .as_ref()
+        .and_then(|s| s.get("accounts"))
+        .and_then(Value::as_array)
+    {
+        let _ = inputs
+            .account_index
+            .get_or_init(|| super::view::AccountIndex::new(accs));
+    }
+    if let Some(proxies) = inputs
+        .proxy_pool
+        .as_ref()
+        .and_then(|s| s.get("proxies"))
+        .and_then(Value::as_array)
+    {
+        let _ = inputs
+            .proxy_index
+            .get_or_init(|| super::view::ProxyIndex::new(proxies));
+    }
+    // Each slot's view is independent: project medium/large lists on scoped threads (order kept).
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
         .clamp(1, 8);
-    let mut items: Vec<Value> = if listed.len() >= 64 && workers > 1 {
+    let mut items: Vec<Value> = if listed.len() >= 16 && workers > 1 {
         let chunk = listed.len().div_ceil(workers);
         std::thread::scope(|scope| {
             let handles: Vec<_> = listed
@@ -333,7 +337,8 @@ pub fn build_vm_list(
     let queue_max = match pq.and_then(|p| p.get("queue_max")) {
         Some(v) if !v.is_null() => v.clone(),
         _ => {
-            let raw = inputs.routing.get("pool").and_then(|p| p.get("queue_max"));
+            let raw = vm2_core::routing::vendors::scheduler(&inputs.routing, "anthropic")
+                .and_then(|p| p.get("queue_max"));
             let n = number(raw);
             if raw.is_none_or(|r| r.is_null() || r.as_str() == Some("")) || !n.is_finite() {
                 json!(50)
@@ -345,6 +350,9 @@ pub fn build_vm_list(
     pool_queue.insert("queue_max".into(), queue_max);
     let total = items.len();
     let mut data = Map::new();
+    if inputs.runtime_unavailable || total != listed.len() {
+        data.insert("stale".into(), Value::Bool(true));
+    }
     data.insert("items".into(), Value::Array(items));
     data.insert(
         "active_vm".into(),
@@ -475,6 +483,11 @@ pub async fn list_vms(
         Ok(v) => v,
         Err(_) => return crate::response::internal_error(),
     };
+    let status = if built.refresh_failed && matches!(auth.kind, AuthKind::Integration) {
+        "stale-error"
+    } else {
+        status
+    };
     if filter_owner.is_none() && filter_supplier.is_none() {
         return send_cached(&meta, built.body.clone(), &built.etag, status);
     }
@@ -516,11 +529,16 @@ async fn load_list(
     let key = list_key(svc, role, owner_user_id.as_deref());
     let data = svc.data.clone();
     let clock = svc.clock.clone();
+    let policy = svc
+        .lifecycle
+        .as_ref()
+        .and_then(|lc| lc.policy.get())
+        .cloned();
     svc.list_cache
         .get_or_load(&key, bypass, move || {
             Box::pin(async move {
                 let t0 = std::time::Instant::now();
-                let records = data.records().await;
+                let (records, complete) = data.records_snapshot().await;
                 let t_records = t0.elapsed();
                 let inputs = data.inputs(&records, bypass).await;
                 let t_inputs = t0.elapsed();
@@ -533,8 +551,31 @@ async fn load_list(
                     .join(" ");
                 let now = clock() as f64;
                 let n = records.len();
-                let built = tokio::task::spawn_blocking(move || {
-                    build_vm_list(&records, &inputs, role, owner_user_id.as_deref(), now)
+                let built = crate::swr::spawn_blocking_load(move || {
+                    let mut list =
+                        build_vm_list(&records, &inputs, role, owner_user_id.as_deref(), now);
+                    if !complete {
+                        list["data"]["stale"] = Value::Bool(true);
+                    }
+                    if let Some(policy) = policy
+                        && let Some(items) = list["data"]["items"].as_array_mut()
+                    {
+                        for (item, record) in items.iter_mut().zip(filter_for_role(
+                            &records,
+                            role,
+                            owner_user_id.as_deref(),
+                        )) {
+                            if let vm2_slot::jscompat_local::json::JsValue::Object(raw) =
+                                vm2_slot::json_bridge::from_serde(record)
+                                && let Some(state) = policy.state(&raw)
+                            {
+                                item["lifecycle"] = vm2_slot::json_bridge::to_serde(
+                                    &vm2_slot::jscompat_local::json::JsValue::Object(state),
+                                );
+                            }
+                        }
+                    }
+                    list
                 })
                 .await
                 .map_err(|e| e.to_string());

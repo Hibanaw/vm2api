@@ -9,9 +9,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Exact count of canonical `FlatStreamEvent` variants in the symmetric response pipeline.
-pub const FLAT_STREAM_EVENT_VARIANT_COUNT: usize = 17;
-
 /// Protocol-neutral token usage telemetry.
 /// Uses `Option<u64>` so incremental `message_delta` updates do not overwrite `message_start`
 /// `input_tokens` / `cache_read_input_tokens` with zeros.
@@ -259,7 +256,6 @@ impl FlatStreamEvent {
     }
 }
 
-#[allow(dead_code)]
 fn restore_mapped_text(id_map: &AttemptIdMap, text: &str) -> String {
     id_map.restore_mapped_text_cow(text).into_owned()
 }

@@ -255,6 +255,7 @@ impl TrafficGuard {
         self.duplicate_windows.clear();
     }
 
+    #[cfg(test)]
     pub fn active_concurrency_for(&self, principal: &RiskPrincipal) -> usize {
         let key = traffic_subject_key(principal);
         self.concurrency
@@ -374,6 +375,7 @@ impl TrafficGuard {
         }
     }
 
+    #[cfg(test)]
     pub fn check_duplicate_at(
         &self,
         principal: &RiskPrincipal,
@@ -397,11 +399,24 @@ impl TrafficGuard {
         if !policy.is_duplicate_active() {
             return Ok(());
         }
-        // Health probes and "continue" are repeated by design.
-        if crate::vm2_engine::is_low_signal_inbound(inbound_body, fallback_text) {
-            return Ok(());
-        }
-        let Some(request_hash) = duplicate_request_fingerprint(inbound_body, fallback_text) else {
+        self.apply_duplicate_at(
+            principal,
+            model,
+            duplicate_digest(inbound_body, fallback_text),
+            policy,
+            now_ms,
+        )
+    }
+
+    pub(crate) fn apply_duplicate_at(
+        &self,
+        principal: &RiskPrincipal,
+        model: &str,
+        digest: Option<String>,
+        policy: &HardRulesPolicy,
+        now_ms: u64,
+    ) -> Result<(), TrafficRejection> {
+        let Some(request_hash) = digest else {
             return Ok(());
         };
         let key = format!(
@@ -472,6 +487,14 @@ pub fn duplicate_request_fingerprint(
         return None;
     }
     Some(hex::encode(hasher.finalize()))
+}
+
+pub(crate) fn duplicate_digest(body: Option<&serde_json::Value>, fallback: &str) -> Option<String> {
+    // Health probes and "continue" are repeated by design.
+    if crate::vm2_engine::is_low_signal_inbound(body, fallback) {
+        return None;
+    }
+    duplicate_request_fingerprint(body, fallback)
 }
 
 fn fingerprint_inbound_body(body: &serde_json::Value) -> Option<String> {
@@ -758,6 +781,12 @@ fn hash_len_bytes(hasher: &mut Sha256, bytes: &[u8]) {
 /// directly into `Sha256` without allocating a heap `String`. Returns `true` if any non-whitespace
 /// character was emitted.
 fn hash_normalized_text_streaming(hasher: &mut Sha256, input: &str) -> bool {
+    // Long transcripts often arrive already normalized. Hash the original
+    // bytes in one call only when the normalizer would be the identity.
+    if is_normalized_ascii(input.as_bytes()) {
+        hasher.update(input.as_bytes());
+        return !input.is_empty();
+    }
     let mut buf = [0u8; 1024];
     let mut len = 0usize;
     let mut saw_non_ws = false;
@@ -781,6 +810,18 @@ fn hash_normalized_text_streaming(hasher: &mut Sha256, input: &str) -> bool {
             pending_ws = false;
         }
         saw_non_ws = true;
+        // ASCII lowercasing always emits exactly one byte. Keep the same
+        // whitespace and escape state across ASCII and Unicode runs.
+        if ch.is_ascii() {
+            if len == buf.len() {
+                hasher.update(buf.as_slice());
+                len = 0;
+            }
+            buf[len] = ch.to_ascii_lowercase() as u8;
+            len += 1;
+            prev_was_backslash = ch == '\\';
+            continue;
+        }
         for lc in ch.to_lowercase() {
             let need = lc.len_utf8();
             if len + need > buf.len() {
@@ -790,12 +831,52 @@ fn hash_normalized_text_streaming(hasher: &mut Sha256, input: &str) -> bool {
             lc.encode_utf8(&mut buf[len..len + need]);
             len += need;
         }
-        prev_was_backslash = ch == '\\';
+        prev_was_backslash = false;
     }
     if len > 0 {
         hasher.update(&buf[..len]);
     }
     saw_non_ws
+}
+
+fn is_normalized_ascii(bytes: &[u8]) -> bool {
+    // Sixteen lanes at a time. Only printable lowercase ASCII can bypass
+    // normalization. Reject high bytes before doing per-lane arithmetic so
+    // addition never carries into an adjacent byte.
+    const ONES: u128 = u128::from_le_bytes([1; 16]);
+    const HIGH: u128 = ONES * 128;
+    fn in_range(word: u128, lo: u8, hi: u8) -> u128 {
+        (word + ONES * (128 - u128::from(lo))) & !(word + ONES * (127 - u128::from(hi))) & HIGH
+    }
+    let mut previous = b' ';
+    let (blocks, tail) = bytes.as_chunks::<16>();
+    for &block in blocks {
+        let word = u128::from_le_bytes(block);
+        if word & HIGH != 0 || in_range(word, b' ', b'~') != HIGH || in_range(word, b'A', b'Z') != 0
+        {
+            return false;
+        }
+        let prev = (word << 8) | u128::from(previous);
+        // Printable input is already >= 0x20, so the high bit of each
+        // byte plus 0x5f distinguishes space from every other byte.
+        let spaces = !(word + ONES * 0x5f) & HIGH;
+        if spaces & (!(prev + ONES * 0x5f) | in_range(prev, b'\\', b'\\')) != 0 {
+            return false;
+        }
+        previous = block[15];
+    }
+    for &byte in tail {
+        match byte {
+            b' '..=b'~' if !byte.is_ascii_uppercase() => {
+                if byte == b' ' && matches!(previous, b' ' | b'\\') {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        previous = byte;
+    }
+    previous != b' '
 }
 
 fn evict_sliding_window_map(map: &DashMap<String, SlidingWindowBucket>, cutoff: u64, cap: usize) {
@@ -1008,6 +1089,30 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn cpu_digest_and_inline_share_one_duplicate_window() {
+        let cpu =
+            crate::vm2_engine::DuplicateCpu::new(std::sync::Arc::new(vm2_gate::run::InlineCpu));
+        let guard = TrafficGuard::new();
+        let policy = HardRulesPolicy::default();
+        let p = test_principal("dev-cpu", "key");
+        let body =
+            serde_json::json!({"messages":[{"role":"user","content":"mixed 中文 ".repeat(12000)}]});
+        let digest = cpu.digest(&body, "fallback").await;
+        assert!(digest.is_some());
+        assert_eq!(digest, duplicate_digest(Some(&body), "fallback"));
+        for _ in 0..policy.duplicate_max_repeats {
+            guard
+                .apply_duplicate_at(&p, "claude", digest.clone(), &policy, 1000)
+                .unwrap();
+        }
+        assert!(
+            guard
+                .check_duplicate_request_at(&p, "claude", Some(&body), "fallback", &policy, 1001)
+                .is_err()
+        );
+    }
+
     #[test]
     fn streaming_normalizer_matches_normalize_text_exactly() {
         let samples = [
@@ -1033,6 +1138,59 @@ mod tests {
                 h_ref.as_slice(),
                 "digest mismatch for {s:?} (expected {expected:?})"
             );
+        }
+    }
+
+    #[test]
+    fn canonical_ascii_digest_keeps_byte_boundaries_and_escapes() {
+        assert!(is_normalized_ascii(b"synthetic question 12 a a"));
+        for byte in 0..=127u8 {
+            for prefix in ["", "x", "x ", "x\\"] {
+                for suffix in ["", " t", "a", "中"] {
+                    let s = format!("{prefix}{}{suffix}", char::from(byte));
+                    let mut h = Sha256::new();
+                    let expected = crate::text_prepare::normalize_text(&s);
+                    assert_eq!(
+                        hash_normalized_text_streaming(&mut h, &s),
+                        !expected.is_empty()
+                    );
+                    assert_eq!(h.finalize(), Sha256::digest(expected.as_bytes()), "{s:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_ascii_shortcut_matches_scalar_at_every_lane() {
+        for offset in 0..34 {
+            for byte in 0..=255 {
+                for prior in [b'z', b' ', b'\\'] {
+                    let mut bytes = [b'a'; 36];
+                    bytes[offset] = prior;
+                    bytes[offset + 1] = byte;
+                    let expected = bytes[0] != b' '
+                        && bytes
+                            .iter()
+                            .all(|b| b.is_ascii_graphic() && !b.is_ascii_uppercase() || *b == b' ')
+                        && !bytes.windows(2).any(|p| p == b"  " || p == b"\\ ");
+                    assert_eq!(is_normalized_ascii(&bytes), expected, "{bytes:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_hash_keeps_whitespace_and_unicode_across_buffer_boundaries() {
+        for size in [1022, 1023, 1024, 1025, 2048] {
+            for tail in [" \tA", " 中İ文", "\\ \n Z", "🚲 \u{000b}B", "ZZ  "] {
+                let input = format!("{}{tail}", "A".repeat(size));
+                let mut hash = Sha256::new();
+                assert!(hash_normalized_text_streaming(&mut hash, &input));
+                assert_eq!(
+                    hash.finalize(),
+                    Sha256::digest(crate::text_prepare::normalize_text(&input))
+                );
+            }
         }
     }
 
