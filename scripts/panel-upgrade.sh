@@ -7,12 +7,23 @@ CONTAINER=$3
 PREVIOUS_ID=$4
 TAG=$5
 ARCH=$6
-if [ "$ARCH" != amd64 ] || ! printf '%s\n' "$TAG" | grep -Eq '^v2\.[0-9]+\.[0-9]+-quota\.[0-9a-f]{12}-amd64$'; then
-  echo 'A published amd64 vm2api-quota 2.x image is required.' >&2
-  exit 1
-fi
 shift 6
 cd "$ROOT"
+
+QUOTA_IMAGE=ghcr.io/hibanaw/vm2api-quota
+QUOTA_UPGRADE=no
+if [ ! -e .git ]; then
+  case "$TAG" in *-quota.*) QUOTA_UPGRADE=yes ;; esac
+  if [ "${VM2API_IMAGE:-}" = "$QUOTA_IMAGE" ] ||
+    grep -Fqx "VM2API_IMAGE=$QUOTA_IMAGE" .env 2>/dev/null; then
+    QUOTA_UPGRADE=yes
+  fi
+  if [ "$QUOTA_UPGRADE" = yes ] &&
+    { [ "$ARCH" != amd64 ] || ! printf '%s\n' "$TAG" | grep -Eq '^v2\.[0-9]+\.[0-9]+-quota\.[0-9a-f]{12}-amd64$'; }; then
+    echo 'A published amd64 vm2api-quota 2.x image is required.' >&2
+    exit 1
+  fi
+fi
 
 COMPOSE_FILE_LIST=''
 for file do
@@ -383,7 +394,9 @@ else
   # A release can be visible before its architecture-specific image exists.
   # Stage the target for Compose without pinning a failed upgrade in .env.
   export VM2API_IMAGE_TAG="$IMAGE_TAG"
-  export VM2API_IMAGE=ghcr.io/hibanaw/vm2api-quota
+  if [ "$QUOTA_UPGRADE" = yes ]; then
+    export VM2API_IMAGE="$QUOTA_IMAGE"
+  fi
   compose pull vm2api
   node_preflight
   # Image upgrades do not refresh Compose files. Add only the bind missing
@@ -416,10 +429,12 @@ EOF
     COMPOSE_FILE_LIST="$COMPOSE_FILE_LIST:$CRAG_BIND_FILE"
   fi
   touch .env
-  if grep -q '^VM2API_IMAGE=' .env; then
-    sed -i.bak "s|^VM2API_IMAGE=.*|VM2API_IMAGE=$VM2API_IMAGE|" .env
-  else
-    printf '\nVM2API_IMAGE=%s\n' "$VM2API_IMAGE" >> .env
+  if [ "$QUOTA_UPGRADE" = yes ]; then
+    if grep -q '^VM2API_IMAGE=' .env; then
+      sed -i.bak "s|^VM2API_IMAGE=.*|VM2API_IMAGE=$QUOTA_IMAGE|" .env
+    else
+      printf '\nVM2API_IMAGE=%s\n' "$QUOTA_IMAGE" >> .env
+    fi
   fi
   if grep -q '^VM2API_IMAGE_TAG=' .env; then
     sed -i.bak "s|^VM2API_IMAGE_TAG=.*|VM2API_IMAGE_TAG=$IMAGE_TAG|" .env
@@ -479,7 +494,9 @@ while [ "$attempt" -lt 45 ]; do
     # Image installs keep deploy/install.sh on the host; refresh it with VERSION so host-side
     # commands (prepare-gemini) never run an older installer under the new tag (#4773).
     if [ ! -e .git ]; then
-      INSTALLER_URL="https://raw.githubusercontent.com/${VM2API_GITHUB_REPO:-dofastted/vm2api}/$TAG/deploy/install.sh"
+      INSTALLER_REPO=dofastted/vm2api
+      [ "$QUOTA_UPGRADE" != yes ] || INSTALLER_REPO=Hibanaw/vm2api
+      INSTALLER_URL="https://raw.githubusercontent.com/${VM2API_GITHUB_REPO:-$INSTALLER_REPO}/$TAG/deploy/install.sh"
       INSTALLER_NEW=""
       if mkdir -p deploy && INSTALLER_NEW=$(mktemp "deploy/.install.sh.XXXXXX") && docker exec "$CONTAINER" python3 -c '
 import sys, urllib.request
