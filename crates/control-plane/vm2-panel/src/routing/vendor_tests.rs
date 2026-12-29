@@ -283,6 +283,31 @@ fn routing_fixture(name: &str, doc: Value) -> (RoutingRuntime, Arc<TestGateway>)
 }
 
 #[tokio::test]
+async fn anthropic_weekly_pace_is_saved_and_loaded_by_the_gateway() {
+    let (runtime, gateway) = routing_fixture("anthropic-weekly-pace", json!({}));
+    let patch =
+        |vendor: &str| json!({"vendors":{(vendor):{"scheduler":{"strategy":"weekly_pace"}}}});
+
+    let receipt = runtime.put(patch("anthropic")).await.unwrap();
+    assert_eq!(receipt["applied"], true);
+    for vendor in ["openai", "google"] {
+        assert_eq!(runtime.put(patch(vendor)).await.unwrap_err().status, 400);
+    }
+
+    let path = "/vendors/anthropic/scheduler/strategy";
+    let expected = json!("weekly_pace");
+    let saved = config::load_vendor_routing(&runtime.path).unwrap();
+    let live = gateway.0.routing();
+    assert_eq!(saved.pointer(path), Some(&expected));
+    assert_eq!(live.raw.pointer(path), Some(&expected));
+    assert_eq!(
+        vm2_schedcfg::pools::VirtualCfg::from_routing(&live.raw).strategy_for_scope("anthropic"),
+        "weekly_pace"
+    );
+    std::fs::remove_dir_all(runtime.path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
 async fn routing_saves_preserve_private_google_config_only_on_disk() {
     let initial = json!({"oauth_client_secret":"synthetic-old", "enabled":true});
     let (rt, gateway) = routing_fixture(

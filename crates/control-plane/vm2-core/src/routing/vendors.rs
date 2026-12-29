@@ -556,7 +556,10 @@ fn valid_field(vendor: &str, key: &str, value: &Value) -> bool {
     };
     let google = vendor == "google";
     match key {
-        "strategy" => matches!(value.as_str(), Some("balanced" | "fill" | "cache_first")),
+        "strategy" => {
+            matches!(value.as_str(), Some("balanced" | "fill" | "cache_first"))
+                || (vendor == "anthropic" && value.as_str() == Some("weekly_pace"))
+        }
         "credential_health" => matches!(value.as_str(), Some("off" | "shadow" | "enforce")),
         "reject_foreign_session" => matches!(value.as_str(), Some("off" | "observe" | "enforce")),
         "delivery_mode" => matches!(value.as_str(), Some("realtime" | "verified")),

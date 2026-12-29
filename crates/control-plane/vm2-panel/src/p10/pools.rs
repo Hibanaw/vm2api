@@ -183,11 +183,12 @@ const SYSTEM_PROMPT_MAX_BYTES: usize = 64 * 1024;
 const MAX_FALLBACK_DEPTH: usize = 3;
 const VALID_PROVIDER_SCOPES: [&str; 5] = ["anthropic", "openai", "google", "api", "mixed"];
 const VALID_POOL_ROLES: [&str; 5] = ["primary", "standard", "overflow", "downgrade", "dedicated"];
-const VALID_INTRA_TIER: [&str; 6] = [
+const VALID_INTRA_TIER: [&str; 7] = [
     "least_inflight_swrr",
     "balanced",
     "fill",
     "cache_first",
+    "weekly_pace",
     "ordered",
     "inherit",
 ];
@@ -3439,8 +3440,17 @@ mod saturation_attribute_tests {
             "balanced",
             "fill",
             "cache_first",
+            "weekly_pace",
             "ordered",
         ] {
+            let created = validate_pool_input(
+                &json!({ "name": "New Pool", "intra_tier_strategy": explicit }),
+                None,
+                &json!({}),
+            )
+            .unwrap();
+            assert_eq!(created.get("intra_tier_strategy"), Some(&json!(explicit)));
+
             let existing = json!({
                 "name": "Existing",
                 "slug": "existing",
